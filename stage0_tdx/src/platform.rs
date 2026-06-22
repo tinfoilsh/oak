@@ -482,4 +482,16 @@ impl oak_stage0::Platform for Tdx {
     fn wbvind() {
         tdvmcall_wbinvd().unwrap()
     }
+
+    // TDX has multiple measurement registers (MRTD + RTMR0..3) compared 
+    // to SEV's single launch measurement, so we don't need to validate 
+    // the workload here. The client checks the MRTD/RTMRs in the TDQUOTE.
+    fn validate_measured_boot(
+        _cmdline: &[u8],
+        _initrd_digest: &[u8],
+        _kernel_setup_data: &[u8],
+        _kernel_bytes: &[u8],
+    ) -> bool {
+        true
+    }
 }
