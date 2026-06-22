@@ -403,6 +403,18 @@ impl oak_stage0::Platform for Tdx {
         extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: td_hob_digest.into() })
             .expect("TD-HOB RTMR0 extend failed");
 
+        // EV_SEPARATOR between platform-firmware events (TD-HOB above) and
+        // configuration events (ACPI extends to follow). TDVF convention
+        // is SHA-384 of four zero bytes.
+        let separator_digest = Sha384::digest([0u8; 4]);
+        let mut sep_hex = [0u8; 96];
+        hex::encode_to_slice(separator_digest.as_slice(), &mut sep_hex)
+            .expect("hex buf sized for 48-byte digest");
+        let sep_hex_str = core::str::from_utf8(&sep_hex).expect("hex output is ASCII");
+        info!("RTMR0[1] Separator sha2-384:{}", sep_hex_str);
+        extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: separator_digest.into() })
+            .expect("Separator RTMR0 extend failed");
+
         info!("initialize platform completed");
     }
 
