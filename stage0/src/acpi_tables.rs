@@ -204,6 +204,25 @@ impl Rsdp {
             Some(Xsdt::new_mut(VirtAddr::new(self.xsdt_address)))
         }
     }
+
+    /// Recomputes the RSDP checksum byte(s). Call after mutating any field
+    /// that's included in the checksum (e.g. `rsdt_address`). For ACPI 1.0
+    /// RSDPs only the 20-byte checksum is updated; for revision >= 2 the
+    /// extended checksum covering the full struct is updated as well.
+    pub fn update_checksum(&mut self) {
+        self.checksum = 0;
+        let sum: u8 =
+            self.as_bytes()[..20].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        self.checksum = 0u8.wrapping_sub(sum);
+
+        if self.revision >= 2 {
+            self.extended_checksum = 0;
+            let len = self.length as usize;
+            let sum: u8 =
+                self.as_bytes()[..len].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            self.extended_checksum = 0u8.wrapping_sub(sum);
+        }
+    }
 }
 
 /// Header common for all ACPI tables.
