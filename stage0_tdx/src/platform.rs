@@ -35,10 +35,11 @@ use oak_stage0::{
     Madt, Rsdp, RsdtEntryPairMut, BOOT_ALLOC,
 };
 use oak_tdx_guest::{
-    tdcall::get_td_info,
+    tdcall::{extend_rtmr, get_td_info, ExtensionBuffer, RtmrIndex},
     vmcall::{call_cpuid, msr_read, msr_write, tdvmcall_wbinvd},
 };
 use serial::Debug;
+use sha2::{Digest, Sha384};
 use x86_64::{
     instructions::tlb,
     registers::control::Cr3,
@@ -379,6 +380,28 @@ impl oak_stage0::Platform for Tdx {
         accept_tdx_memory(e820_table);
         accept_legacy_rom_area();
         handle_legacy_smbios(e820_table);
+
+        // Extend RTMR0 with SHA-384 of the TD-HOB bytes. Hash spans the
+        // PHIT + resource HOBs and excludes the trailing EndOfHobList HOB
+        let hit = hob::get_hit().expect("TD-HOB available at initialize_platform");
+        let hob_base = hob::get_hob_start() as u64;
+        let td_hob_len = (hit.end_of_hob_list - hob_base - 8) as usize;
+        // Safety: TD_HOB_START is mapped by layout.ld and populated by the
+        // VMM at TD launch; the iterator in `accept_tdx_memory` has already
+        // walked this same range to derive the E820 table, so the bytes
+        // are present and the length is sane.
+        let td_hob_bytes =
+            unsafe { core::slice::from_raw_parts(hob_base as *const u8, td_hob_len) };
+        let td_hob_digest = Sha384::digest(td_hob_bytes);
+        // Use encode_to_slice to avoid heap allocation - BOOT_ALLOC is
+        // tight at this point in boot and a 96-byte alloc panics here
+        let mut hex_buf = [0u8; 96];
+        hex::encode_to_slice(td_hob_digest.as_slice(), &mut hex_buf)
+            .expect("hex buf sized for 48-byte digest");
+        let hex_str = core::str::from_utf8(&hex_buf).expect("hex output is ASCII");
+        info!("RTMR0[0] TD-HOB len={} sha2-384:{}", td_hob_len, hex_str);
+        extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: td_hob_digest.into() })
+            .expect("TD-HOB RTMR0 extend failed");
 
         info!("initialize platform completed");
     }
