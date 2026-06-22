@@ -269,6 +269,13 @@ impl Platform for Sev {
         // RTMRs; per-file ACPI digests aren't extended into any register here.
     }
 
+    fn measure_workload_rtmr2(
+        _cmdline_sha384: &[u8; 48],
+        _initrd_sha384: Option<&[u8; 48]>,
+    ) {
+        // SEV has no RTMR2 to extend.
+    }
+
     fn populate_zero_page(zero_page: &mut ZeroPage) {
         if sev_status().contains(SevStatus::SNP_ACTIVE) {
             // Safety: we're only interested in the pointer value of SEV_SECRETS, not its

@@ -88,6 +88,12 @@ impl crate::Platform for Base {
 
     fn measure_acpi_tables(_digests: &AcpiDigestsFinalized) {}
 
+    fn measure_workload_rtmr2(
+        _cmdline_sha384: &[u8; 48],
+        _initrd_sha384: Option<&[u8; 48]>,
+    ) {
+    }
+
     fn deinit_platform() {}
 
     fn populate_zero_page(_zero_page: &mut ZeroPage) {}

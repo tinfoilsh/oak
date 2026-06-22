@@ -490,6 +490,25 @@ impl oak_stage0::Platform for Tdx {
         }
     }
 
+    fn measure_workload_rtmr2(
+        cmdline_sha384: &[u8; 48],
+        initrd_sha384: Option<&[u8; 48]>,
+    ) {
+        // Extend RTMR2 with SHA-384 of the workload's cmdline and initrd,
+        // matching TDVF (cmdline then initrd with no trailing separator).
+        info!("RTMR2[cmdline] sha2-384:{}", hex::encode(cmdline_sha384));
+        extend_rtmr(RtmrIndex::Rtmr2, &ExtensionBuffer { data: *cmdline_sha384 })
+            .expect("cmdline RTMR2 extend failed");
+
+        if let Some(initrd) = initrd_sha384 {
+            info!("RTMR2[initrd] sha2-384:{}", hex::encode(initrd));
+            extend_rtmr(RtmrIndex::Rtmr2, &ExtensionBuffer { data: *initrd })
+                .expect("initrd RTMR2 extend failed");
+        } else {
+            info!("RTMR2[initrd] no initrd loaded; skipping extension");
+        }
+    }
+
     fn deinit_platform() {
         //TODO: b/360488922 - impl deinit_platform
     }

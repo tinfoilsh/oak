@@ -138,6 +138,18 @@ pub trait Platform {
     /// because RTMRs don't exist in those measurement models.
     fn measure_acpi_tables(digests: &AcpiDigestsFinalized);
 
+    /// Extend platform-specific measurement registers with workload-side
+    /// digests destined for RTMR2: cmdline and initrd.
+    ///
+    /// Order: cmdline first, then initrd if present. Matches TDVF's
+    /// direct-boot RTMR2 sequence in structure, though byte values diverge
+    /// (stage0 hashes the cmdline as plain ASCII without OVMF's
+    /// `" initrd=initrd"` suffix). SEV/base is no-op.
+    fn measure_workload_rtmr2(
+        cmdline_sha384: &[u8; 48],
+        initrd_sha384: Option<&[u8; 48]>,
+    );
+
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///
     /// The assumption is that after this operation there will no longer be any

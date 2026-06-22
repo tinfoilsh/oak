@@ -38,7 +38,7 @@ use oak_dice::evidence::{
 use oak_linux_boot_params::{BootE820Entry, E820EntryType};
 use oak_proto_rust::oak::attestation::v1::DiceData;
 use oak_stage0_dice::{derive_sealing_cdi, DerivedKey};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use x86_64::{
     instructions::{hlt, interrupts::int3},
     registers::segmentation::*,
@@ -192,13 +192,19 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     // Extend RTMR0 with the per-file ACPI digests on TDX (no-op on SEV).
     P::measure_acpi_tables(&acpi_digests);
 
+    let mut initrd_sha384: Option<[u8; 48]> = None;
     let ram_disk_sha2_256_digest =
         initramfs::try_load_initial_ram_disk(&mut fwcfg, zero_page.e820_table(), &kernel)
             .map(|ram_disk| {
                 zero_page.set_initial_ram_disk(ram_disk);
+                initrd_sha384 = Some(Sha384::digest(ram_disk).into());
                 ram_disk.measure()
             })
             .unwrap_or_default();
+
+    // Extend RTMR2 with cmdline + initrd SHA-384 digests on TDX (no-op on SEV).
+    let cmdline_sha384: [u8; 48] = Sha384::digest(cmdline.as_bytes()).into();
+    P::measure_workload_rtmr2(&cmdline_sha384, initrd_sha384.as_ref());
 
     #[cfg(feature = "sev_kernel_hashes")]
     {
