@@ -35,7 +35,9 @@ use x86_64::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::{acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage};
+use crate::{
+    acpi::AcpiDigestsFinalized, acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage,
+};
 
 /// Abstraction around MMIO (memory-mapped I/O) read/write access.
 ///
@@ -127,6 +129,14 @@ pub trait Platform {
     /// Platform-specific modifications and validations of ACPI tables, starting
     /// from RSDP, including RSDT, XSDT, APIC aka MADT.
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str>;
+
+    /// Extend platform-specific measurement registers with the per-file ACPI
+    /// digests captured during `build_acpi_tables`.
+    ///
+    /// For TDX this extends RTMR0 with SHA-384(table_loader), SHA-384(rsdp),
+    /// SHA-384(acpi_tables) in TDVF order. For SEV/base this is a no-op
+    /// because RTMRs don't exist in those measurement models.
+    fn measure_acpi_tables(digests: &AcpiDigestsFinalized);
 
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///

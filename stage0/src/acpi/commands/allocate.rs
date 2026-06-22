@@ -19,13 +19,13 @@ use core::{
     fmt::{Debug, Formatter, Result as FmtResult},
 };
 
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 #[cfg(test)]
 use zerocopy::{Immutable, IntoBytes};
 
 use super::{Invoke, Pad, RomfileName};
 use crate::{
-    acpi::{files::Files, Zone},
+    acpi::{files::Files, AcpiDigests, Zone},
     fw_cfg::Firmware,
     pci::PciWindows,
 };
@@ -75,7 +75,7 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for Allocate {
         files: &mut F,
         fwcfg: &mut FW,
         _pci_windows: Option<&PciWindows>,
-        acpi_digest: &mut Sha256,
+        digests: &mut AcpiDigests,
     ) -> Result<(), &'static str> {
         let file = fwcfg.find(self.file()).unwrap();
 
@@ -89,7 +89,18 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for Allocate {
         )?;
 
         fwcfg.read_file(&file, buf)?;
-        acpi_digest.update(buf);
+        digests.combined_sha256.update(&*buf);
+
+        // Per-file SHA-384 dispatch: hash the freshly-loaded, pre-mutation
+        // bytes so the TDX RTMR0 sequence matches TDVF before any final
+        // ACPI modifications. Match by suffix because the file prefix
+        // (e.g. "etc/") varies by VMM.
+        let name = self.file().to_bytes();
+        if name.ends_with(b"acpi/rsdp") {
+            digests.rsdp_sha384.update(&*buf);
+        } else if name.ends_with(b"acpi/tables") {
+            digests.tables_sha384.update(&*buf);
+        }
         Ok(())
     }
 }

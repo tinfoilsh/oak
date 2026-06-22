@@ -28,6 +28,7 @@ use core::{
 use log::info;
 use oak_linux_boot_params::{BootE820Entry, E820EntryType};
 use oak_stage0::{
+    acpi::AcpiDigestsFinalized,
     hal::PortFactory,
     mailbox::{FirmwareMailbox, OsMailbox},
     paging,
@@ -472,6 +473,21 @@ impl oak_stage0::Platform for Tdx {
         } // else: there is no XSDT.
 
         Err("Could not find a MADT where to update or add a Multiprocessor Wakeup structure.")
+    }
+
+    fn measure_acpi_tables(digests: &AcpiDigestsFinalized) {
+        // Extend RTMR0 with per-file SHA-384 of table_loader, RSDP, and
+        // acpi_tables in TDVF order, completing the stage0 RTMR0 sequence
+        // (TD-HOB → Separator → table_loader → RSDP → ACPI tables).
+        for (label, digest) in [
+            ("table_loader", &digests.table_loader_sha384),
+            ("rsdp", &digests.rsdp_sha384),
+            ("acpi_tables", &digests.tables_sha384),
+        ] {
+            info!("RTMR0[{}] sha2-384:{}", label, hex::encode(digest));
+            extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: *digest })
+                .expect("ACPI RTMR0 extend failed");
+        }
     }
 
     fn deinit_platform() {

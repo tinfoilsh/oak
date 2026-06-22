@@ -264,6 +264,11 @@ impl Platform for Sev {
         result
     }
 
+    fn measure_acpi_tables(_digests: &oak_stage0::acpi::AcpiDigestsFinalized) {
+        // SEV's measurement model is the launch measurement + DICE chain, not
+        // RTMRs; per-file ACPI digests aren't extended into any register here.
+    }
+
     fn populate_zero_page(zero_page: &mut ZeroPage) {
         if sev_status().contains(SevStatus::SNP_ACTIVE) {
             // Safety: we're only interested in the pointer value of SEV_SECRETS, not its

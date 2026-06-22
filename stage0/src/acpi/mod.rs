@@ -23,7 +23,7 @@
 use core::{ffi::CStr, mem::MaybeUninit, ops::Deref};
 
 use oak_linux_boot_params::{BootE820Entry, E820EntryType};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use strum::FromRepr;
 
 use crate::{
@@ -59,6 +59,55 @@ type HighMemoryAllocator = linked_list_allocator::LockedHeap;
 pub static HIGH_MEMORY_ALLOCATOR: HighMemoryAllocator = HighMemoryAllocator::empty();
 
 const TABLE_LOADER_FILE_NAME: &CStr = c"etc/table-loader";
+
+/// Streaming digests captured during `build_acpi_tables`.
+///
+/// - `combined_sha256` feeds the existing dormant `acpi_hash=` cmdline gate
+///   and the `Stage0Measurements.acpi_digest` protobuf field. Hashes
+///   `table_loader || rsdp || acpi_tables` concatenated, in load order.
+/// - The three SHA-384 fields are per-file, used by platforms that
+///   measure ACPI into a measurement register (TDX RTMR0 in TDVF order:
+///   table_loader → rsdp → acpi_tables). SEV ignores them.
+pub struct AcpiDigests {
+    pub combined_sha256: Sha256,
+    pub table_loader_sha384: Sha384,
+    pub rsdp_sha384: Sha384,
+    pub tables_sha384: Sha384,
+}
+
+impl AcpiDigests {
+    pub fn new() -> Self {
+        Self {
+            combined_sha256: Sha256::default(),
+            table_loader_sha384: Sha384::default(),
+            rsdp_sha384: Sha384::default(),
+            tables_sha384: Sha384::default(),
+        }
+    }
+
+    pub fn finalize(self) -> AcpiDigestsFinalized {
+        AcpiDigestsFinalized {
+            combined_sha256: self.combined_sha256.finalize().into(),
+            table_loader_sha384: self.table_loader_sha384.finalize().into(),
+            rsdp_sha384: self.rsdp_sha384.finalize().into(),
+            tables_sha384: self.tables_sha384.finalize().into(),
+        }
+    }
+}
+
+impl Default for AcpiDigests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Finalized digest bytes for handoff across crate boundaries.
+pub struct AcpiDigestsFinalized {
+    pub combined_sha256: [u8; 32],
+    pub table_loader_sha384: [u8; 48],
+    pub rsdp_sha384: [u8; 48],
+    pub tables_sha384: [u8; 48],
+}
 
 #[repr(u8)]
 #[derive(Debug, FromRepr)]
@@ -116,7 +165,7 @@ pub fn setup_high_allocator(zero_page: &mut ZeroPage) -> Result<(), &'static str
 /// Returns the address of the RSDP table.
 pub fn build_acpi_tables<P: crate::Platform>(
     fwcfg: &mut FwCfg<P>,
-    acpi_digest: &mut Sha256,
+    digests: &mut AcpiDigests,
     pci_windows: Option<PciWindows>,
 ) -> Result<&'static Rsdp, &'static str> {
     let mut files = MemFiles::new(&LOW_MEMORY_ALLOCATOR, &HIGH_MEMORY_ALLOCATOR);
@@ -129,7 +178,8 @@ pub fn build_acpi_tables<P: crate::Platform>(
     }
 
     let buf = fwcfg.read_file_vec(&file)?;
-    acpi_digest.update(&buf);
+    digests.combined_sha256.update(&buf);
+    digests.table_loader_sha384.update(&buf);
 
     // We can't use zerocopy::FromBytes/IntoBytes here, as the fields of the structs
     // have padding that zerocopy doesn't support.
@@ -143,7 +193,7 @@ pub fn build_acpi_tables<P: crate::Platform>(
     };
 
     for command in commands {
-        command.invoke(&mut files, fwcfg, pci_windows.as_ref(), acpi_digest)?;
+        command.invoke(&mut files, fwcfg, pci_windows.as_ref(), digests)?;
     }
 
     // Strictly speaking we should search through the low memory to find the RSDP,
@@ -367,7 +417,7 @@ mod tests {
     #[test]
     pub fn test_add_checksum() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut digest = AcpiDigests::new();
 
         files.new_file(
             c"test",
@@ -387,7 +437,7 @@ mod tests {
     #[gtest]
     pub fn test_add_checksum_simple() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut digest = AcpiDigests::new();
 
         // File does not exist.
         expect_that!(
@@ -460,7 +510,7 @@ mod tests {
     #[gtest]
     pub fn test_add_pointer() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut digest = AcpiDigests::new();
 
         // Obviously we have no idea where exactly that file lands so we need to
         // dynamically determine its location.
