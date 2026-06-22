@@ -509,6 +509,31 @@ impl oak_stage0::Platform for Tdx {
         }
     }
 
+    fn measure_workload_rtmr1(
+        kernel_sha384: &[u8; 48],
+        e820_sha384: &[u8; 48],
+        setup_data_sha384: Option<&[u8; 48]>,
+    ) {
+        // Extend RTMR1 with the system-spec digests. Order: kernel -> E820
+        //  -> setup_data (setup_data conditional on presence in fw_cfg).
+        // Plain SHA-384 of the kernel bytes - no PE/COFF Authenticode.
+        info!("RTMR1[kernel] sha2-384:{}", hex::encode(kernel_sha384));
+        extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *kernel_sha384 })
+            .expect("kernel RTMR1 extend failed");
+
+        info!("RTMR1[e820] sha2-384:{}", hex::encode(e820_sha384));
+        extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *e820_sha384 })
+            .expect("e820 RTMR1 extend failed");
+
+        if let Some(sd) = setup_data_sha384 {
+            info!("RTMR1[setup_data] sha2-384:{}", hex::encode(sd));
+            extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *sd })
+                .expect("setup_data RTMR1 extend failed");
+        } else {
+            info!("RTMR1[setup_data] no setup_data loaded; skipping extension");
+        }
+    }
+
     fn deinit_platform() {
         //TODO: b/360488922 - impl deinit_platform
     }

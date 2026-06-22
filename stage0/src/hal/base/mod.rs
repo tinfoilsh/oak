@@ -94,6 +94,13 @@ impl crate::Platform for Base {
     ) {
     }
 
+    fn measure_workload_rtmr1(
+        _kernel_sha384: &[u8; 48],
+        _e820_sha384: &[u8; 48],
+        _setup_data_sha384: Option<&[u8; 48]>,
+    ) {
+    }
+
     fn deinit_platform() {}
 
     fn populate_zero_page(_zero_page: &mut ZeroPage) {}

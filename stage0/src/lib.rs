@@ -155,8 +155,16 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     allocator::init_global_allocator(zero_page.e820_table());
 
     #[allow(unused_variables)]
-    let (setup_data, setup_data_sha2_256_digest) =
-        zero_page.try_fill_hdr_from_setup_data(&mut fwcfg).unwrap_or_default();
+    let setup_data_result = zero_page.try_fill_hdr_from_setup_data(&mut fwcfg);
+    // Preserve Option<setup_data_sha384> so RTMR1 only extends
+    // the setup_data event when one was actually loaded from fw_cfg.
+    let setup_data_sha384: Option<[u8; 48]> =
+        setup_data_result.as_ref().map(|(buf, _)| Sha384::digest(buf).into());
+    // `_setup_data` is only consumed by the SEV `validate_measured_boot`
+    // cfg-block below. TDX measures setup_data via the `setup_data_sha384`
+    // digest above (extended into RTMR1). Underscore prefix avoids the
+    // unused-var warning when `sev_kernel_hashes` is off (TDX default).
+    let (_setup_data, setup_data_sha2_256_digest) = setup_data_result.unwrap_or_default();
 
     P::populate_zero_page(&mut zero_page);
 
@@ -213,7 +221,7 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     assert!(P::validate_measured_boot(
         cmdline.as_bytes(),
         &ram_disk_sha2_256_digest,
-        setup_data.as_bytes(),
+        _setup_data.as_bytes(),
         kernel.as_bytes()));
     }
 
@@ -223,6 +231,11 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     zero_page.set_type_of_loader(zero_page::BOOT_LOADER_TYPE_UNDEFINED);
 
     let memory_map_sha2_256_digest = zero_page.e820_table().measure();
+
+    // Extend RTMR1 with kernel + E820 + setup_data SHA-384 digests on TDX.
+    let kernel_sha384: [u8; 48] = Sha384::digest(kernel.as_bytes()).into();
+    let e820_sha384: [u8; 48] = Sha384::digest(zero_page.e820_table().as_bytes()).into();
+    P::measure_workload_rtmr1(&kernel_sha384, &e820_sha384, setup_data_sha384.as_ref());
 
     let stage0_event_proto = oak_proto_rust::oak::attestation::v1::Stage0Measurements {
         setup_data_digest: setup_data_sha2_256_digest.as_bytes().to_vec(),

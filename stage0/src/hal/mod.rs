@@ -150,6 +150,20 @@ pub trait Platform {
         initrd_sha384: Option<&[u8; 48]>,
     );
 
+    /// Extend platform-specific measurement registers with system-spec
+    /// digests destined for RTMR1: kernel image, E820 table, and
+    /// (optionally) setup_data chain.
+    ///
+    /// Order: kernel -> E820 -> setup_data. setup_data extension is
+    /// conditional on its presence in fw_cfg (cvmimage may or may not
+    /// provide one). Kernel hash is plain SHA-384 of the loaded kernel
+    /// bytes (not Authenticode). SEV/base no-op.
+    fn measure_workload_rtmr1(
+        kernel_sha384: &[u8; 48],
+        e820_sha384: &[u8; 48],
+        setup_data_sha384: Option<&[u8; 48]>,
+    );
+
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///
     /// The assumption is that after this operation there will no longer be any

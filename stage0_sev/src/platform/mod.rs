@@ -276,6 +276,14 @@ impl Platform for Sev {
         // SEV has no RTMR2 to extend.
     }
 
+    fn measure_workload_rtmr1(
+        _kernel_sha384: &[u8; 48],
+        _e820_sha384: &[u8; 48],
+        _setup_data_sha384: Option<&[u8; 48]>,
+    ) {
+        // SEV has no RTMR1 to extend.
+    }
+
     fn populate_zero_page(zero_page: &mut ZeroPage) {
         if sev_status().contains(SevStatus::SNP_ACTIVE) {
             // Safety: we're only interested in the pointer value of SEV_SECRETS, not its
