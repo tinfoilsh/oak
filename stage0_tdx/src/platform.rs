@@ -28,6 +28,7 @@ use core::{
 use log::info;
 use oak_linux_boot_params::{BootE820Entry, E820EntryType};
 use oak_stage0::{
+    acpi::AcpiDigestsFinalized,
     hal::PortFactory,
     mailbox::{FirmwareMailbox, OsMailbox},
     paging,
@@ -35,10 +36,11 @@ use oak_stage0::{
     Madt, Rsdp, RsdtEntryPairMut, BOOT_ALLOC,
 };
 use oak_tdx_guest::{
-    tdcall::get_td_info,
+    tdcall::{extend_rtmr, get_td_info, ExtensionBuffer, RtmrIndex},
     vmcall::{call_cpuid, msr_read, msr_write, tdvmcall_wbinvd},
 };
 use serial::Debug;
+use sha2::{Digest, Sha384};
 use x86_64::{
     instructions::tlb,
     registers::control::Cr3,
@@ -380,6 +382,40 @@ impl oak_stage0::Platform for Tdx {
         accept_legacy_rom_area();
         handle_legacy_smbios(e820_table);
 
+        // Extend RTMR0 with SHA-384 of the TD-HOB bytes. Hash spans the
+        // PHIT + resource HOBs and excludes the trailing EndOfHobList HOB
+        let hit = hob::get_hit().expect("TD-HOB available at initialize_platform");
+        let hob_base = hob::get_hob_start() as u64;
+        let td_hob_len = (hit.end_of_hob_list - hob_base - 8) as usize;
+        // Safety: TD_HOB_START is mapped by layout.ld and populated by the
+        // VMM at TD launch; the iterator in `accept_tdx_memory` has already
+        // walked this same range to derive the E820 table, so the bytes
+        // are present and the length is sane.
+        let td_hob_bytes =
+            unsafe { core::slice::from_raw_parts(hob_base as *const u8, td_hob_len) };
+        let td_hob_digest = Sha384::digest(td_hob_bytes);
+        // Use encode_to_slice to avoid heap allocation - BOOT_ALLOC is
+        // tight at this point in boot and a 96-byte alloc panics here
+        let mut hex_buf = [0u8; 96];
+        hex::encode_to_slice(td_hob_digest.as_slice(), &mut hex_buf)
+            .expect("hex buf sized for 48-byte digest");
+        let hex_str = core::str::from_utf8(&hex_buf).expect("hex output is ASCII");
+        info!("RTMR0[0] TD-HOB len={} sha2-384:{}", td_hob_len, hex_str);
+        extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: td_hob_digest.into() })
+            .expect("TD-HOB RTMR0 extend failed");
+
+        // EV_SEPARATOR between platform-firmware events (TD-HOB above) and
+        // configuration events (ACPI extends to follow). TDVF convention
+        // is SHA-384 of four zero bytes.
+        let separator_digest = Sha384::digest([0u8; 4]);
+        let mut sep_hex = [0u8; 96];
+        hex::encode_to_slice(separator_digest.as_slice(), &mut sep_hex)
+            .expect("hex buf sized for 48-byte digest");
+        let sep_hex_str = core::str::from_utf8(&sep_hex).expect("hex output is ASCII");
+        info!("RTMR0[1] Separator sha2-384:{}", sep_hex_str);
+        extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: separator_digest.into() })
+            .expect("Separator RTMR0 extend failed");
+
         info!("initialize platform completed");
     }
 
@@ -437,6 +473,65 @@ impl oak_stage0::Platform for Tdx {
         } // else: there is no XSDT.
 
         Err("Could not find a MADT where to update or add a Multiprocessor Wakeup structure.")
+    }
+
+    fn measure_acpi_tables(digests: &AcpiDigestsFinalized) {
+        // Extend RTMR0 with per-file SHA-384 of table_loader, RSDP, and
+        // acpi_tables in TDVF order, completing the stage0 RTMR0 sequence
+        // (TD-HOB → Separator → table_loader → RSDP → ACPI tables).
+        for (label, digest) in [
+            ("table_loader", &digests.table_loader_sha384),
+            ("rsdp", &digests.rsdp_sha384),
+            ("acpi_tables", &digests.tables_sha384),
+        ] {
+            info!("RTMR0[{}] sha2-384:{}", label, hex::encode(digest));
+            extend_rtmr(RtmrIndex::Rtmr0, &ExtensionBuffer { data: *digest })
+                .expect("ACPI RTMR0 extend failed");
+        }
+    }
+
+    fn measure_workload_rtmr2(
+        cmdline_sha384: &[u8; 48],
+        initrd_sha384: Option<&[u8; 48]>,
+    ) {
+        // Extend RTMR2 with SHA-384 of the workload's cmdline and initrd,
+        // matching TDVF (cmdline then initrd with no trailing separator).
+        info!("RTMR2[cmdline] sha2-384:{}", hex::encode(cmdline_sha384));
+        extend_rtmr(RtmrIndex::Rtmr2, &ExtensionBuffer { data: *cmdline_sha384 })
+            .expect("cmdline RTMR2 extend failed");
+
+        if let Some(initrd) = initrd_sha384 {
+            info!("RTMR2[initrd] sha2-384:{}", hex::encode(initrd));
+            extend_rtmr(RtmrIndex::Rtmr2, &ExtensionBuffer { data: *initrd })
+                .expect("initrd RTMR2 extend failed");
+        } else {
+            info!("RTMR2[initrd] no initrd loaded; skipping extension");
+        }
+    }
+
+    fn measure_workload_rtmr1(
+        kernel_sha384: &[u8; 48],
+        e820_sha384: &[u8; 48],
+        setup_data_sha384: Option<&[u8; 48]>,
+    ) {
+        // Extend RTMR1 with the system-spec digests. Order: kernel -> E820
+        //  -> setup_data (setup_data conditional on presence in fw_cfg).
+        // Plain SHA-384 of the kernel bytes - no PE/COFF Authenticode.
+        info!("RTMR1[kernel] sha2-384:{}", hex::encode(kernel_sha384));
+        extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *kernel_sha384 })
+            .expect("kernel RTMR1 extend failed");
+
+        info!("RTMR1[e820] sha2-384:{}", hex::encode(e820_sha384));
+        extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *e820_sha384 })
+            .expect("e820 RTMR1 extend failed");
+
+        if let Some(sd) = setup_data_sha384 {
+            info!("RTMR1[setup_data] sha2-384:{}", hex::encode(sd));
+            extend_rtmr(RtmrIndex::Rtmr1, &ExtensionBuffer { data: *sd })
+                .expect("setup_data RTMR1 extend failed");
+        } else {
+            info!("RTMR1[setup_data] no setup_data loaded; skipping extension");
+        }
     }
 
     fn deinit_platform() {

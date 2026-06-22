@@ -33,7 +33,9 @@ use x86_64::{
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{PageAssignment, PortFactory};
-use crate::{acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage};
+use crate::{
+    acpi::AcpiDigestsFinalized, acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage,
+};
 
 pub struct Base {}
 
@@ -82,6 +84,21 @@ impl crate::Platform for Base {
 
     fn finalize_acpi_tables(_rsdp: &mut Rsdp) -> Result<(), &'static str> {
         Ok(())
+    }
+
+    fn measure_acpi_tables(_digests: &AcpiDigestsFinalized) {}
+
+    fn measure_workload_rtmr2(
+        _cmdline_sha384: &[u8; 48],
+        _initrd_sha384: Option<&[u8; 48]>,
+    ) {
+    }
+
+    fn measure_workload_rtmr1(
+        _kernel_sha384: &[u8; 48],
+        _e820_sha384: &[u8; 48],
+        _setup_data_sha384: Option<&[u8; 48]>,
+    ) {
     }
 
     fn deinit_platform() {}

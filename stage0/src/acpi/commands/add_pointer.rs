@@ -19,13 +19,16 @@ use core::{
     fmt::{Debug, Formatter, Result as FmtResult},
 };
 
-use sha2::Sha256;
 #[cfg(test)]
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
 use super::{Invoke, Pad, RomfileName};
-use crate::{acpi::files::Files, fw_cfg::Firmware, pci::PciWindows};
+use crate::{
+    acpi::{files::Files, AcpiDigests},
+    fw_cfg::Firmware,
+    pci::PciWindows,
+};
 
 /// COMMAND_ADD_POINTER - patch the table (originating from `dest_file`) at
 /// `offset`, by adding a pointer to the table originating from `src_file`.
@@ -78,7 +81,7 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for AddPointer {
         files: &mut F,
         _fwcfg: &mut FW,
         _pci_windows: Option<&PciWindows>,
-        _acpi_digest: &mut Sha256,
+        _digests: &mut AcpiDigests,
     ) -> Result<(), &'static str> {
         let src_file_ptr = files.get_file(self.src_file())?.as_ptr();
         let dest_file = files.get_file_mut(self.dest_file())?;

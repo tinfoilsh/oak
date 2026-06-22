@@ -35,7 +35,9 @@ use x86_64::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::{acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage};
+use crate::{
+    acpi::AcpiDigestsFinalized, acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage,
+};
 
 /// Abstraction around MMIO (memory-mapped I/O) read/write access.
 ///
@@ -127,6 +129,40 @@ pub trait Platform {
     /// Platform-specific modifications and validations of ACPI tables, starting
     /// from RSDP, including RSDT, XSDT, APIC aka MADT.
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str>;
+
+    /// Extend platform-specific measurement registers with the per-file ACPI
+    /// digests captured during `build_acpi_tables`.
+    ///
+    /// For TDX this extends RTMR0 with SHA-384(table_loader), SHA-384(rsdp),
+    /// SHA-384(acpi_tables) in TDVF order. For SEV/base this is a no-op
+    /// because RTMRs don't exist in those measurement models.
+    fn measure_acpi_tables(digests: &AcpiDigestsFinalized);
+
+    /// Extend platform-specific measurement registers with workload-side
+    /// digests destined for RTMR2: cmdline and initrd.
+    ///
+    /// Order: cmdline first, then initrd if present. Matches TDVF's
+    /// direct-boot RTMR2 sequence in structure, though byte values diverge
+    /// (stage0 hashes the cmdline as plain ASCII without OVMF's
+    /// `" initrd=initrd"` suffix). SEV/base is no-op.
+    fn measure_workload_rtmr2(
+        cmdline_sha384: &[u8; 48],
+        initrd_sha384: Option<&[u8; 48]>,
+    );
+
+    /// Extend platform-specific measurement registers with system-spec
+    /// digests destined for RTMR1: kernel image, E820 table, and
+    /// (optionally) setup_data chain.
+    ///
+    /// Order: kernel -> E820 -> setup_data. setup_data extension is
+    /// conditional on its presence in fw_cfg (cvmimage may or may not
+    /// provide one). Kernel hash is plain SHA-384 of the loaded kernel
+    /// bytes (not Authenticode). SEV/base no-op.
+    fn measure_workload_rtmr1(
+        kernel_sha384: &[u8; 48],
+        e820_sha384: &[u8; 48],
+        setup_data_sha384: Option<&[u8; 48]>,
+    );
 
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///

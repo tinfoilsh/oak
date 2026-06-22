@@ -264,6 +264,26 @@ impl Platform for Sev {
         result
     }
 
+    fn measure_acpi_tables(_digests: &oak_stage0::acpi::AcpiDigestsFinalized) {
+        // SEV's measurement model is the launch measurement + DICE chain, not
+        // RTMRs; per-file ACPI digests aren't extended into any register here.
+    }
+
+    fn measure_workload_rtmr2(
+        _cmdline_sha384: &[u8; 48],
+        _initrd_sha384: Option<&[u8; 48]>,
+    ) {
+        // SEV has no RTMR2 to extend.
+    }
+
+    fn measure_workload_rtmr1(
+        _kernel_sha384: &[u8; 48],
+        _e820_sha384: &[u8; 48],
+        _setup_data_sha384: Option<&[u8; 48]>,
+    ) {
+        // SEV has no RTMR1 to extend.
+    }
+
     fn populate_zero_page(zero_page: &mut ZeroPage) {
         if sev_status().contains(SevStatus::SNP_ACTIVE) {
             // Safety: we're only interested in the pointer value of SEV_SECRETS, not its
