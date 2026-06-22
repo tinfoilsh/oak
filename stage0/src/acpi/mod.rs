@@ -155,6 +155,16 @@ pub fn build_acpi_tables<P: crate::Platform>(
     // Safety: we ensure that the RSDP is valid before returning a reference to it.
     let rsdp = unsafe { &mut *(rsdp.as_ptr() as *mut Rsdp) };
     rsdp.validate::<P>()?;
+
+    // Workaround: QEMU's TDX path places the RSDT at a non-4-aligned
+    // offset inside etc/acpi/tables but our Rsdt struct requires
+    // 4-byte alignment. To fix, copy the table into a new, aligned
+    // buffer. Can be removed if QEMU upstream fixes the misalignment
+    // or stage0 parsing switches to zerocopy with Unaligned support.
+    if rsdp.rsdt_address != 0 && (rsdp.rsdt_address as usize) % 4 != 0 {
+        relocate_rsdt_to_aligned(rsdp)?;
+    }
+
     log::info!("ACPI tables before finalizing:");
     debug_print_acpi_tables(rsdp)?;
 
@@ -168,6 +178,49 @@ pub fn build_acpi_tables<P: crate::Platform>(
     files.leak();
 
     Ok(rsdp)
+}
+
+/// Copies the RSDT into a 4-byte-aligned buffer in `HIGH_MEMORY_ALLOCATOR`
+/// and rewrites the RSDP to point at the copy. Needed when the producer
+/// (QEMU's `etc/acpi/tables` bundle) lays out the RSDT at a non-aligned
+/// offset, which trips the `slice::from_raw_parts::<u32>` alignment check
+/// in `Rsdt::entries_arr`.
+fn relocate_rsdt_to_aligned(rsdp: &mut Rsdp) -> Result<(), &'static str> {
+    let old_addr = rsdp.rsdt_address as usize;
+    log::info!("RSDT_RELOCATE: misaligned source={:#x}", old_addr);
+
+    // DescriptionHeader::length is at offset 4 (right after the 4-byte
+    // signature). Use unaligned read since the source RSDT is misaligned.
+    let length =
+        unsafe { ((old_addr + 4) as *const u32).read_unaligned() } as usize;
+    log::info!("RSDT_RELOCATE: source length={}", length);
+
+    // Allocate a Vec<u32> whose backing storage is guaranteed to be at least
+    // 4-byte aligned (the alignment of u32), then memcpy the RSDT into it.
+    let word_count = length.div_ceil(core::mem::size_of::<u32>());
+    let mut new_buf: alloc::vec::Vec<u32, _> =
+        alloc::vec::Vec::with_capacity_in(word_count, &HIGH_MEMORY_ALLOCATOR);
+    new_buf.resize(word_count, 0);
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            old_addr as *const u8,
+            new_buf.as_mut_ptr() as *mut u8,
+            length,
+        );
+    }
+
+    let new_ptr = new_buf.as_ptr() as usize;
+    debug_assert_eq!(new_ptr % 4, 0, "Vec<u32> base must be 4-byte aligned");
+    log::info!("RSDT_RELOCATE: relocated to {:#x}", new_ptr);
+
+    // Leak the Vec so the buffer outlives this function; the RSDP now owns
+    // the pointer logically and downstream code never frees ACPI memory.
+    core::mem::forget(new_buf);
+
+    rsdp.rsdt_address = new_ptr as u32;
+    rsdp.update_checksum();
+
+    Ok(())
 }
 
 /// Prints ACPI metadata including RSDP, RSDT and XSDT (if present).

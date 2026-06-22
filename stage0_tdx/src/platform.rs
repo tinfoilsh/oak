@@ -234,6 +234,18 @@ fn accept_tdx_memory(e820_table: &[oak_linux_boot_params::BootE820Entry]) {
     );
 }
 
+/// Accepts the legacy MMIO window [0xA0000, 0xF0000) so the kernel's
+/// `probe_roms()` can scan for option-ROM signatures at fixed addresses
+/// without faulting on unaccepted pages. The BIOS-ROM range [0xF0000,
+/// 0x100000) is accepted separately by `handle_legacy_smbios`.
+fn accept_legacy_rom_area() {
+    let range = PhysFrame::<Size4KiB>::range(
+        PhysFrame::from_start_address(PhysAddr::new(0xA_0000)).unwrap(),
+        PhysFrame::from_start_address(PhysAddr::new(0xF_0000)).unwrap(),
+    );
+    range.accept_page().expect("failed to accept legacy ROM area");
+}
+
 fn handle_legacy_smbios(e820_table: &[oak_linux_boot_params::BootE820Entry]) {
     // Locate the legacy SMBIOS range [0xF_0000, 0x10_0000) in the E820 table.
     // Unwrap() will panic if entry not found with expected start, size, and type.
@@ -365,6 +377,7 @@ impl oak_stage0::Platform for Tdx {
 
         setup_mailbox();
         accept_tdx_memory(e820_table);
+        accept_legacy_rom_area();
         handle_legacy_smbios(e820_table);
 
         info!("initialize platform completed");
@@ -481,5 +494,17 @@ impl oak_stage0::Platform for Tdx {
 
     fn wbvind() {
         tdvmcall_wbinvd().unwrap()
+    }
+
+    // TDX has multiple measurement registers (MRTD + RTMR0..3) compared 
+    // to SEV's single launch measurement, so we don't need to validate 
+    // the workload here. The client checks the MRTD/RTMRs in the TDQUOTE.
+    fn validate_measured_boot(
+        _cmdline: &[u8],
+        _initrd_digest: &[u8],
+        _kernel_setup_data: &[u8],
+        _kernel_bytes: &[u8],
+    ) -> bool {
+        true
     }
 }
