@@ -53,7 +53,7 @@ use zeroize::Zeroize;
 
 use crate::{
     accept_memory::{accept_memory_range, counters, TdAcceptPage},
-    hob::{self, ResourceDescription},
+    hob,
     mmio::Mmio,
     serial,
 };
@@ -281,6 +281,59 @@ fn handle_legacy_smbios(e820_table: &[oak_linux_boot_params::BootE820Entry]) {
     legacy_smbios_range_bytes.zeroize();
 }
 
+/// Derives Linux's early E820 memory map from the measured TD HOB.
+fn derive_e820_from_td_hob(list: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+    let hob_base = list.as_ptr() as u64;
+    let entry_size = size_of::<BootE820Entry>();
+    let mut index = 0usize;
+    let mut resources = 0usize;
+
+    for hob in hob::hobs(list) {
+        let resource = match hob? {
+            hob::Hob::Resource(resource) => resource,
+            hob::Hob::EndOfHobList => continue,
+        };
+        serial::debug!("==================");
+        serial::debug!("Resource type: ", resource.resource_type);
+        serial::debug!("Resource attribute: ", resource.resource_attribute);
+        serial::debug!("Physical start: ", resource.physical_start);
+        serial::debug!("Resource length: ", resource.resource_length);
+
+        let entry_type = if resource.physical_start == hob_base {
+            E820EntryType::NVS
+        } else if resource.physical_start == (addr_of!(TD_MAILBOX) as u64) {
+            E820EntryType::NVS
+        } else if resource.physical_start == 0 {
+            // [0x0, 512KB) is usable
+            E820EntryType::RAM
+        } else if resource.resource_type == 0 {
+            // [0xF_0000, 0x10_0000)
+            E820EntryType::RESERVED
+        } else {
+            E820EntryType::RAM
+        };
+
+        let entry = BootE820Entry::new(
+            resource.physical_start as usize,
+            resource.resource_length as usize,
+            entry_type,
+        );
+        let end = index.checked_add(entry_size).ok_or("E820 table offset overflowed")?;
+        if end > dest.len() {
+            return Err("TD HOB describes more ranges than the E820 table can hold");
+        }
+        dest[index..end].copy_from_slice(entry.as_bytes());
+        index = end;
+        resources += 1;
+    }
+
+    if resources == 0 {
+        return Err("TD HOB describes no memory resources");
+    }
+
+    Ok(index)
+}
+
 pub struct Tdx {}
 
 impl oak_stage0::Platform for Tdx {
@@ -311,63 +364,12 @@ impl oak_stage0::Platform for Tdx {
     fn prefill_e820_table<T: IntoBytes + FromBytes>(dest: &mut T) -> Result<usize, &'static str> {
         serial::debug!("Prefill e820 table from TDHOB");
 
-        let hit = hob::get_hit()?;
-        let mut index = 0;
+        let list = hob::td_hob_list().expect("invalid TD HOB");
 
-        for curr_ptr in hit.into_iter() {
-            let curr_hdr = unsafe { *curr_ptr };
-            // Every HoB entry starts with a Header struct
-            serial::debug!("==================");
-            serial::debug!("HOB PTR: ", curr_ptr as u32);
-            serial::debug!("HOB TYPE: ", curr_hdr.hob_type as u32);
-            serial::debug!("HOB LENGTH: ", curr_hdr.hob_length as u32);
-
-            // We only care the resource descriptor entries
-            if curr_hdr.is_resource_descriptor() {
-                let curr_src = unsafe { *(curr_ptr as *const ResourceDescription) };
-                serial::debug!("Resource type: ", curr_src.resource_type);
-                serial::debug!("Resource attribute: ", curr_src.resource_attribute);
-                serial::debug!("Physical start: ", curr_src.physical_start);
-                serial::debug!("Resource length: ", curr_src.resource_length);
-
-                // Figure out the location of the next E820 entry
-                let new_entry_ptr: *mut BootE820Entry = unsafe {
-                    dest.as_mut_bytes().as_mut_ptr().byte_add(index) as *mut BootE820Entry
-                };
-
-                let entry_type = if curr_src.physical_start == hob::get_hob_start() as u64 {
-                    E820EntryType::NVS // is this correct?
-                } else if curr_src.physical_start == (addr_of!(TD_MAILBOX) as u64) {
-                    E820EntryType::NVS // ditto
-                } else if curr_src.physical_start == 0 {
-                    // [0x0, 512KB) is usable
-                    E820EntryType::RAM
-                } else if curr_src.resource_type == 0 {
-                    // [0xF_0000, 0x10_0000)
-                    E820EntryType::RESERVED
-                } else {
-                    E820EntryType::RAM
-                };
-
-                unsafe {
-                    *new_entry_ptr = BootE820Entry::new(
-                        curr_src.physical_start as usize,
-                        curr_src.resource_length as usize,
-                        entry_type,
-                    );
-                }
-                index += size_of::<BootE820Entry>();
-            } else if curr_hdr.is_end_of_hob_list() {
-                // reached at the end
-            } else {
-                return Err("Unknown resource type found in TD HoB");
-            }
-        }
-        if index == 0 {
-            Err("no valid TD HoB found")
-        } else {
-            Ok(index)
-        }
+        // Abort rather than propagate: returning an error would let shared
+        // stage0 code fall back to `fw_cfg`'s `etc/e820` or to CMOS, both
+        // unmeasured input paths.
+        Ok(derive_e820_from_td_hob(list, dest.as_mut_bytes()).expect("malformed TD HOB list"))
     }
 
     fn initialize_platform(e820_table: &[oak_linux_boot_params::BootE820Entry]) {
@@ -496,8 +498,8 @@ impl oak_stage0::Platform for Tdx {
         tdvmcall_wbinvd().unwrap()
     }
 
-    // TDX has multiple measurement registers (MRTD + RTMR0..3) compared 
-    // to SEV's single launch measurement, so we don't need to validate 
+    // TDX has multiple measurement registers (MRTD + RTMR0..3) compared
+    // to SEV's single launch measurement, so we don't need to validate
     // the workload here. The client checks the MRTD/RTMRs in the TDQUOTE.
     fn validate_measured_boot(
         _cmdline: &[u8],
