@@ -31,6 +31,7 @@ use crate::{
         DescriptionHeader, MultiprocessorWakeup, ProcessorLocalApic, ProcessorLocalX2Apic, Rsdp,
     },
     fw_cfg::FwCfg,
+    hal::MeasuredInput,
     pci::PciWindows,
     Madt, ZeroPage,
 };
@@ -59,6 +60,44 @@ type HighMemoryAllocator = linked_list_allocator::LockedHeap;
 pub static HIGH_MEMORY_ALLOCATOR: HighMemoryAllocator = HighMemoryAllocator::empty();
 
 const TABLE_LOADER_FILE_NAME: &CStr = c"etc/table-loader";
+
+/// The ACPI inputs stage0 obtains from the VMM, as they are loaded.
+///
+/// Feeds both the combined SHA2-256 digest behind `Stage0Measurements` and
+/// `acpi_hash=`, and the platform measurement hook.
+pub struct AcpiInputs {
+    combined_sha256: Sha256,
+    measure: fn(MeasuredInput, &[u8]),
+}
+
+impl AcpiInputs {
+    pub fn new<P: crate::Platform>() -> Self {
+        AcpiInputs { combined_sha256: Sha256::default(), measure: P::measure_input }
+    }
+
+    fn add_table_loader(&mut self, contents: &[u8]) {
+        self.combined_sha256.update(contents);
+        (self.measure)(MeasuredInput::TableLoader, contents);
+    }
+
+    /// Records a file loaded by an `ALLOCATE` command, before any later
+    /// command patches it. Names are matched by suffix because the prefix
+    /// (`etc/` under QEMU) varies by VMM.
+    fn add_file(&mut self, name: &CStr, contents: &[u8]) {
+        self.combined_sha256.update(contents);
+        let name = name.to_bytes();
+        if name.ends_with(b"acpi/rsdp") {
+            (self.measure)(MeasuredInput::AcpiRsdp, contents);
+        } else if name.ends_with(b"acpi/tables") {
+            (self.measure)(MeasuredInput::AcpiTables, contents);
+        }
+    }
+
+    /// The SHA2-256 digest over every ACPI input, in load order.
+    pub fn finalize(self) -> [u8; 32] {
+        self.combined_sha256.finalize().into()
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, FromRepr)]
@@ -116,7 +155,7 @@ pub fn setup_high_allocator(zero_page: &mut ZeroPage) -> Result<(), &'static str
 /// Returns the address of the RSDP table.
 pub fn build_acpi_tables<P: crate::Platform>(
     fwcfg: &mut FwCfg<P>,
-    acpi_digest: &mut Sha256,
+    inputs: &mut AcpiInputs,
     pci_windows: Option<PciWindows>,
 ) -> Result<&'static Rsdp, &'static str> {
     let mut files = MemFiles::new(&LOW_MEMORY_ALLOCATOR, &HIGH_MEMORY_ALLOCATOR);
@@ -128,8 +167,11 @@ pub fn build_acpi_tables<P: crate::Platform>(
         return Err("length of 'etc/table-loader' is not a multiple of command struct size");
     }
 
+    // Read once into private memory and execute only that copy: rereading
+    // mutable input after measuring it would let the host hand stage0
+    // something other than what it committed to.
     let buf = fwcfg.read_file_vec(&file)?;
-    acpi_digest.update(&buf);
+    inputs.add_table_loader(&buf);
 
     // We can't use zerocopy::FromBytes/IntoBytes here, as the fields of the structs
     // have padding that zerocopy doesn't support.
@@ -143,7 +185,7 @@ pub fn build_acpi_tables<P: crate::Platform>(
     };
 
     for command in commands {
-        command.invoke(&mut files, fwcfg, pci_windows.as_ref(), acpi_digest)?;
+        command.invoke(&mut files, fwcfg, pci_windows.as_ref(), inputs)?;
     }
 
     // Strictly speaking we should search through the low memory to find the RSDP,
@@ -191,8 +233,7 @@ fn relocate_rsdt_to_aligned(rsdp: &mut Rsdp) -> Result<(), &'static str> {
 
     // DescriptionHeader::length is at offset 4 (right after the 4-byte
     // signature). Use unaligned read since the source RSDT is misaligned.
-    let length =
-        unsafe { ((old_addr + 4) as *const u32).read_unaligned() } as usize;
+    let length = unsafe { ((old_addr + 4) as *const u32).read_unaligned() } as usize;
     log::info!("RSDT_RELOCATE: source length={}", length);
 
     // Allocate a Vec<u32> whose backing storage is guaranteed to be at least
@@ -324,6 +365,48 @@ mod tests {
 
     type TestFiles = MemFiles<std::alloc::Global, std::alloc::Global>;
 
+    static MEASURED: std::sync::Mutex<Vec<(MeasuredInput, Vec<u8>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn record_measurement(input: MeasuredInput, data: &[u8]) {
+        MEASURED.lock().unwrap().push((input, data.to_vec()));
+    }
+
+    #[gtest]
+    pub fn acpi_inputs_are_measured_whole_and_in_load_order() {
+        MEASURED.lock().unwrap().clear();
+        let mut inputs =
+            AcpiInputs { combined_sha256: Sha256::default(), measure: record_measurement };
+
+        inputs.add_table_loader(b"loader-bytes-including-padding\0\0\0\0");
+        inputs.add_file(c"etc/acpi/rsdp", b"rsdp-bytes");
+        inputs.add_file(c"etc/acpi/tables", b"tables-bytes");
+        inputs.add_file(c"etc/table-loader", b"not-an-acpi-file");
+
+        expect_that!(
+            *MEASURED.lock().unwrap(),
+            eq(&vec![
+                (MeasuredInput::TableLoader, b"loader-bytes-including-padding\0\0\0\0".to_vec()),
+                (MeasuredInput::AcpiRsdp, b"rsdp-bytes".to_vec()),
+                (MeasuredInput::AcpiTables, b"tables-bytes".to_vec()),
+            ])
+        );
+    }
+
+    #[gtest]
+    pub fn acpi_files_are_matched_by_suffix() {
+        MEASURED.lock().unwrap().clear();
+        let mut inputs =
+            AcpiInputs { combined_sha256: Sha256::default(), measure: record_measurement };
+
+        inputs.add_file(c"vmm/acpi/rsdp", b"rsdp-bytes");
+
+        expect_that!(
+            *MEASURED.lock().unwrap(),
+            eq(&vec![(MeasuredInput::AcpiRsdp, b"rsdp-bytes".to_vec())])
+        );
+    }
+
     #[test]
     pub fn test_table_loader_interpretation() {
         let raw = std::fs::read(oak_file_utils::data_path("stage0/testdata/table_loader"))
@@ -367,7 +450,7 @@ mod tests {
     #[test]
     pub fn test_add_checksum() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut inputs = AcpiInputs::new::<crate::hal::Base>();
 
         files.new_file(
             c"test",
@@ -375,7 +458,7 @@ mod tests {
         );
 
         AddChecksum::new("test", 12, 0, 12)
-            .invoke(&mut files, &mut TestFirmware, None, &mut digest)
+            .invoke(&mut files, &mut TestFirmware, None, &mut inputs)
             .expect("failed to compute checksum");
 
         assert_that!(
@@ -387,7 +470,7 @@ mod tests {
     #[gtest]
     pub fn test_add_checksum_simple() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut inputs = AcpiInputs::new::<crate::hal::Base>();
 
         // File does not exist.
         expect_that!(
@@ -395,7 +478,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             err(anything())
         );
@@ -408,7 +491,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             err(anything())
         );
@@ -419,7 +502,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             err(anything())
         );
@@ -430,7 +513,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             err(anything())
         );
@@ -441,7 +524,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             ok(())
         );
@@ -451,7 +534,7 @@ mod tests {
                 &mut files,
                 &mut TestFirmware,
                 None,
-                &mut digest
+                &mut inputs
             ),
             ok(())
         );
@@ -460,7 +543,7 @@ mod tests {
     #[gtest]
     pub fn test_add_pointer() {
         let mut files = TestFiles::default();
-        let mut digest = Sha256::default();
+        let mut inputs = AcpiInputs::new::<crate::hal::Base>();
 
         // Obviously we have no idea where exactly that file lands so we need to
         // dynamically determine its location.
@@ -470,7 +553,7 @@ mod tests {
 
         // Check 1: can we just write our own address?
         AddPointer::new("test", "test", 0, 8)
-            .invoke(&mut files, &mut TestFirmware, None, &mut digest)
+            .invoke(&mut files, &mut TestFirmware, None, &mut inputs)
             .expect("failed to add pointer");
 
         let expected = address.to_le_bytes();
@@ -482,7 +565,7 @@ mod tests {
 
         let expected = (address + offset).to_le_bytes();
         AddPointer::new("test", "test", 0, 8)
-            .invoke(&mut files, &mut TestFirmware, None, &mut digest)
+            .invoke(&mut files, &mut TestFirmware, None, &mut inputs)
             .expect("failed to add pointer");
         expect_that!(files.get_file(c"test"), ok(eq(&expected[..])));
 
@@ -492,7 +575,7 @@ mod tests {
         // Check 3: store a most definitely 32-bit address and see that it works.
         files.get_file_mut(c"test").unwrap().zeroize();
         AddPointer::new("test", "32bit", 0, 8)
-            .invoke(&mut files, &mut TestFirmware, None, &mut digest)
+            .invoke(&mut files, &mut TestFirmware, None, &mut inputs)
             .expect("failed to add pointer");
         expect_that!(files.get_file(c"test"), ok(eq(&address.to_le_bytes()[..])));
 
@@ -501,7 +584,7 @@ mod tests {
         files.get_file_mut(c"test").unwrap().zeroize();
         let expected: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0xDD, 0xCC, 0xBB, 0xAA];
         AddPointer::new("test", "32bit", 4, 4)
-            .invoke(&mut files, &mut TestFirmware, None, &mut digest)
+            .invoke(&mut files, &mut TestFirmware, None, &mut inputs)
             .expect("failed to add pointer");
         expect_that!(files.get_file(c"test"), ok(eq(&expected[..])));
     }

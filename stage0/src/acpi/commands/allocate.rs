@@ -19,13 +19,12 @@ use core::{
     fmt::{Debug, Formatter, Result as FmtResult},
 };
 
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use zerocopy::{Immutable, IntoBytes};
 
 use super::{Invoke, Pad, RomfileName};
 use crate::{
-    acpi::{files::Files, Zone},
+    acpi::{files::Files, AcpiInputs, Zone},
     fw_cfg::Firmware,
     pci::PciWindows,
 };
@@ -75,11 +74,14 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for Allocate {
         files: &mut F,
         fwcfg: &mut FW,
         _pci_windows: Option<&PciWindows>,
-        acpi_digest: &mut Sha256,
+        inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str> {
-        let file = fwcfg.find(self.file()).unwrap();
+        let file = fwcfg.find(self.file()).ok_or("COMMAND_ALLOCATE names an unknown file")?;
 
-        let layout = core::alloc::Layout::from_size_align(file.size(), self.align as usize)
+        // Tables parsed through aligned `u32` reads (the RSDT entries array,
+        // for one) stay parseable when the VMM asks for byte granularity.
+        let effective_align = (self.align as usize).max(4);
+        let layout = core::alloc::Layout::from_size_align(file.size(), effective_align)
             .map_err(|_| "invalid file layout requested")?;
 
         let buf = files.allocate(
@@ -89,7 +91,9 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for Allocate {
         )?;
 
         fwcfg.read_file(&file, buf)?;
-        acpi_digest.update(buf);
+        // Measure the bytes as loaded, before any later ADD_POINTER or
+        // ADD_CHECKSUM command patches them in place.
+        inputs.add_file(self.file(), buf);
         Ok(())
     }
 }

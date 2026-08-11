@@ -20,10 +20,12 @@ use core::{
     mem::size_of_val,
 };
 
-use sha2::Sha256;
-
 use super::{Invoke, Pad, RomfileName};
-use crate::{acpi::files::Files, fw_cfg::Firmware, pci::PciWindows};
+use crate::{
+    acpi::{files::Files, AcpiInputs},
+    fw_cfg::Firmware,
+    pci::PciWindows,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -51,7 +53,7 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for AddPciHoles {
         files: &mut F,
         _fwcfg: &mut FW,
         pci_windows: Option<&PciWindows>,
-        _acpi_digest: &mut Sha256,
+        _inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str> {
         let file = files.get_file_mut(self.file())?;
 

@@ -14,10 +14,13 @@
 // limitations under the License.
 //
 
-use sha2::Sha256;
 use strum::FromRepr;
 
-use crate::{acpi::files::Files, fw_cfg::Firmware, pci::PciWindows};
+use crate::{
+    acpi::{files::Files, AcpiInputs},
+    fw_cfg::Firmware,
+    pci::PciWindows,
+};
 
 mod add_checksum;
 mod add_pci_holes;
@@ -25,7 +28,6 @@ mod add_pci_root_stage1;
 mod add_pci_root_stage2;
 mod add_pointer;
 mod allocate;
-mod write_pointer;
 
 pub const ROMFILE_LOADER_FILESZ: usize = 56;
 pub type RomfileName = [u8; ROMFILE_LOADER_FILESZ];
@@ -36,7 +38,6 @@ pub use add_pci_root_stage1::AddPciRootStage1;
 pub use add_pci_root_stage2::AddPciRootStage2;
 pub use add_pointer::AddPointer;
 pub use allocate::Allocate;
-pub use write_pointer::WritePointer;
 
 #[repr(u32)]
 #[derive(Debug, Eq, FromRepr, Ord, PartialEq, PartialOrd)]
@@ -44,18 +45,11 @@ pub enum CommandTag {
     Allocate = 1,
     AddPointer = 2,
     AddChecksum = 3,
-    WritePointer = 4,
 
     // Extended VMM-specific commands
     AddPciHoles = 0x80000001,
     AddPciRootStage1 = 0x80000003,
     AddPciRootStage2 = 0x80000004,
-}
-
-impl CommandTag {
-    /// VMM-specific commands that are not supported by QEMU should have the
-    /// highest bit set.
-    pub const VMM_SPECIFIC: u32 = 0x80000000;
 }
 
 pub trait Invoke<FW: Firmware, F: Files> {
@@ -64,7 +58,7 @@ pub trait Invoke<FW: Firmware, F: Files> {
         files: &mut F,
         fwcfg: &mut FW,
         pci_windows: Option<&PciWindows>,
-        acpi_digest: &mut Sha256,
+        inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str>;
 }
 
@@ -75,7 +69,6 @@ union Body {
     allocate: Allocate,
     pointer: AddPointer,
     checksum: AddChecksum,
-    wr_pointer: WritePointer,
     pci_holes: AddPciHoles,
     pci_root_stage1: AddPciRootStage1,
     pci_root_stage2: AddPciRootStage2,
@@ -133,7 +126,6 @@ impl core::fmt::Debug for RomfileCommand {
                     Some(CommandTag::Allocate) => unsafe { &self.body.allocate },
                     Some(CommandTag::AddPointer) => unsafe { &self.body.pointer },
                     Some(CommandTag::AddChecksum) => unsafe { &self.body.checksum },
-                    Some(CommandTag::WritePointer) => unsafe { &self.body.wr_pointer },
                     Some(CommandTag::AddPciHoles) => unsafe { &self.body.pci_holes },
                     Some(CommandTag::AddPciRootStage1) => unsafe { &self.body.pci_root_stage1 },
                     Some(CommandTag::AddPciRootStage2) => unsafe { &self.body.pci_root_stage2 },
@@ -156,33 +148,28 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for RomfileCommand {
         files: &mut F,
         fwcfg: &mut FW,
         pci_windows: Option<&PciWindows>,
-        acpi_digest: &mut Sha256,
+        inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str> {
-        if self.tag > CommandTag::VMM_SPECIFIC && self.tag().is_none() {
-            log::warn!("ignoring proprietary ACPI linker command with tag {:#x}", self.tag);
+        // Stage0 implements only the commands it needs to construct the
+        // tables; anything else is not a capability of this firmware at all.
+        // A zero command word is the VMM's padding, not an error.
+        let Some(tag) = self.tag() else {
+            if self.tag != 0 {
+                log::warn!("ignoring unimplemented ACPI linker command {:#x}", self.tag);
+            }
             return Ok(());
-        }
-        if self.tag == 0 {
-            // Safety: interpreting the union as a byte array is safe, as it makes no
-            // assumptions about the meaning of any of the bytes.
-            log::debug!("ignoring empty ACPI linker command with body {:?}", unsafe {
-                &self.body.padding
-            });
-            return Ok(());
-        }
+        };
 
         // Safety: we extract the value out of the union based on the tag value, which
         // is safe to do.
-        let command: &dyn Invoke<FW, F> = match self.tag() {
-            Some(CommandTag::Allocate) => unsafe { &self.body.allocate },
-            Some(CommandTag::AddPointer) => unsafe { &self.body.pointer },
-            Some(CommandTag::AddChecksum) => unsafe { &self.body.checksum },
-            Some(CommandTag::WritePointer) => unsafe { &self.body.wr_pointer },
-            Some(CommandTag::AddPciHoles) => unsafe { &self.body.pci_holes },
-            Some(CommandTag::AddPciRootStage1) => unsafe { &self.body.pci_root_stage1 },
-            Some(CommandTag::AddPciRootStage2) => unsafe { &self.body.pci_root_stage2 },
-            _ => return Err("Invalid command tag in table-loader"),
+        let command: &dyn Invoke<FW, F> = match tag {
+            CommandTag::Allocate => unsafe { &self.body.allocate },
+            CommandTag::AddPointer => unsafe { &self.body.pointer },
+            CommandTag::AddChecksum => unsafe { &self.body.checksum },
+            CommandTag::AddPciHoles => unsafe { &self.body.pci_holes },
+            CommandTag::AddPciRootStage1 => unsafe { &self.body.pci_root_stage1 },
+            CommandTag::AddPciRootStage2 => unsafe { &self.body.pci_root_stage2 },
         };
-        command.invoke(files, fwcfg, pci_windows, acpi_digest)
+        command.invoke(files, fwcfg, pci_windows, inputs)
     }
 }

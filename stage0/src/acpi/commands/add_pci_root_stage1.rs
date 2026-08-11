@@ -16,12 +16,11 @@
 
 use core::{ffi::CStr, fmt::Debug, iter::zip};
 
-use sha2::Sha256;
-
 use crate::{
     acpi::{
         commands::{Invoke, Pad, RomfileName},
         files::Files,
+        AcpiInputs,
     },
     fw_cfg::Firmware,
     pci::{read_pci_crs_allowlist, PciWindows},
@@ -68,7 +67,7 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for AddPciRootStage1 {
         files: &mut F,
         fwcfg: &mut FW,
         pci_windows: Option<&PciWindows>,
-        _acpi_digest: &mut Sha256,
+        _inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str> {
         log::warn!("AddPciRootStage1 untested; command: {:?}", self);
         let file = files.get_file_mut(self.file())?;

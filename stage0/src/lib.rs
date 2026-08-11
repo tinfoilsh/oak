@@ -179,15 +179,15 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     // we build the ACPI tables.
     let pci_windows = pci::init::<P>(&mut fwcfg, &mut zero_page).unwrap();
 
-    let mut acpi_digest = Sha256::default();
-    let rsdp = acpi::build_acpi_tables(&mut fwcfg, &mut acpi_digest, pci_windows).unwrap();
+    let mut acpi_inputs = acpi::AcpiInputs::new::<P>();
+    let rsdp = acpi::build_acpi_tables(&mut fwcfg, &mut acpi_inputs, pci_windows).unwrap();
     zero_page.set_acpi_rsdp_addr(PhysAddr::new(rsdp as *const _ as u64));
-    let acpi_digest = acpi_digest.finalize();
-    let mut acpi_sha2_256_digest = Measurement::default();
-    acpi_sha2_256_digest[..].copy_from_slice(&acpi_digest[..]);
+    let acpi_sha2_256_digest: Measurement = acpi_inputs.finalize();
 
     // Verify ACPI table integrity against cmdline-specified hash (if present).
-    acpi_verify::verify_acpi_hash(&cmdline, &acpi_sha2_256_digest);
+    if P::interprets_acpi_hash_parameter() {
+        acpi_verify::verify_acpi_hash(&cmdline, &acpi_sha2_256_digest);
+    }
 
     let ram_disk_sha2_256_digest =
         initramfs::try_load_initial_ram_disk(&mut fwcfg, zero_page.e820_table(), &kernel)
