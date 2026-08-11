@@ -21,6 +21,7 @@ extern crate alloc;
 mod accept_memory;
 mod attestation;
 mod hob;
+mod measure;
 mod mmio;
 pub mod platform;
 pub mod serial;

@@ -53,7 +53,7 @@ use zeroize::Zeroize;
 
 use crate::{
     accept_memory::{accept_memory_range, counters, TdAcceptPage},
-    hob,
+    hob, measure,
     mmio::Mmio,
     serial,
 };
@@ -378,7 +378,11 @@ impl oak_stage0::Platform for Tdx {
     fn prefill_e820_table<T: IntoBytes + FromBytes>(dest: &mut T) -> Result<usize, &'static str> {
         serial::debug!("Prefill e820 table from TDHOB");
 
+        // Committed before the memory map is derived from it and before any
+        // memory is accepted. Hashed in place: the early-boot allocator is too
+        // tight to rely on here.
         let list = hob::td_hob_list().expect("invalid TD HOB");
+        Self::measure_input(MeasuredInput::TdHob, list);
 
         // Abort rather than propagate: returning an error would let shared
         // stage0 code fall back to `fw_cfg`'s `etc/e820` or to CMOS, both
@@ -399,7 +403,24 @@ impl oak_stage0::Platform for Tdx {
         info!("initialize platform completed");
     }
 
-    fn measure_input(_input: MeasuredInput, _data: &[u8]) {}
+    fn measure_input(input: MeasuredInput, data: &[u8]) {
+        measure::measure(input, data);
+    }
+
+    fn dice_handoff() -> bool {
+        // Appending `--dice-data` and friends would mutate the command line
+        // after it was measured into RTMR2.
+        false
+    }
+
+    fn interprets_acpi_hash_parameter() -> bool {
+        // The RTMR0 ACPI events bind the ACPI inputs directly.
+        false
+    }
+
+    fn requires_direct_boot_inputs() -> bool {
+        true
+    }
 
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str> {
         // In TDX, we need add a MultiprocessorWakeupStructure (ACPI specification table
@@ -458,6 +479,8 @@ impl oak_stage0::Platform for Tdx {
     }
 
     fn deinit_platform() {
+        // Last point at which stage0 can still refuse to hand over control.
+        measure::assert_profile_complete();
         //TODO: b/360488922 - impl deinit_platform
     }
     fn populate_zero_page(_: &mut oak_stage0::ZeroPage) {
