@@ -33,6 +33,7 @@ mod config_access;
 mod device;
 mod ich9;
 mod machine;
+mod mch;
 mod resource_allocator;
 
 use device::Bdf;
@@ -365,6 +366,9 @@ pub fn init<P: Platform>(
             // This must happen before fw_cfg ACPI table access, as QEMU regenerates
             // FADT with the current PM base value on first access.
             ich9::init_ich9_pm(config_access.lock().as_mut())?;
+            // QEMU emits the matching MCFG ACPI table once PCIEXBAR is
+            // programmed. The window is reserved in E820 by the platform.
+            mch::enable_ecam(config_access.lock().as_mut(), 0xE000_0000)?;
             init_machine::<P, Q35>(root_bus, firmware, zero_page, config_access)
         }
         (vendor_id, device_id) => {

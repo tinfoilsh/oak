@@ -281,6 +281,10 @@ fn handle_legacy_smbios(e820_table: &[oak_linux_boot_params::BootE820Entry]) {
     legacy_smbios_range_bytes.zeroize();
 }
 
+/// The q35 PCIe ECAM window stage0 programs into the MCH's `PCIEXBAR`.
+const ECAM_BASE: usize = 0xE000_0000;
+const ECAM_SIZE: usize = 0x1000_0000;
+
 /// Derives Linux's early E820 memory map from the measured TD HOB.
 fn derive_e820_from_td_hob(list: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
     let hob_base = list.as_ptr() as u64;
@@ -330,6 +334,16 @@ fn derive_e820_from_td_hob(list: &[u8], dest: &mut [u8]) -> Result<usize, &'stat
     if resources == 0 {
         return Err("TD HOB describes no memory resources");
     }
+
+    // Without this reservation Linux would see the ECAM window as RAM and
+    // `pci=realloc` would hand it out.
+    let entry = BootE820Entry::new(ECAM_BASE, ECAM_SIZE, E820EntryType::RESERVED);
+    let end = index.checked_add(entry_size).ok_or("E820 table offset overflowed")?;
+    if end > dest.len() {
+        return Err("no room in the E820 table for the ECAM reservation");
+    }
+    dest[index..end].copy_from_slice(entry.as_bytes());
+    index = end;
 
     Ok(index)
 }
