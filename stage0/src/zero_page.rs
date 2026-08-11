@@ -14,8 +14,13 @@
 // limitations under the License.
 //
 
-use alloc::{ffi::CString, vec::Vec};
-use core::{mem::size_of, ops::Range, slice};
+use alloc::vec::Vec;
+use core::{
+    ffi::CStr,
+    mem::{size_of, size_of_val},
+    ops::Range,
+    slice,
+};
 
 use oak_linux_boot_params::{BootE820Entry, BootParams, E820EntryType};
 use x86_64::PhysAddr;
@@ -69,7 +74,7 @@ impl ZeroPage {
     ///
     /// See <https://www.kernel.org/doc/html/v6.3/x86/boot.html> for more information.
     ///
-    /// Returns the measurement (SHA2-384 digest) of the setup data if it was
+    /// Returns the measurement (SHA2-256 digest) of the setup data if it was
     /// found, otherwise the measurement is all zeros.
     pub fn try_fill_hdr_from_setup_data<P: crate::Platform>(
         &mut self,
@@ -89,23 +94,16 @@ impl ZeroPage {
         let buf = unsafe { slice::from_raw_parts_mut::<u8>(address.as_mut_ptr(), size) };
         let actual_size = fw_cfg.read_file(&file, buf).expect("could not read setup data");
         assert_eq!(actual_size, size, "setup data did not match expected size");
-        // The initial ram disk location and size are not constant. We will overwrite it
-        // later anyway, so we overwrite it with zeros before measuring so
-        // we can get consistent measurement. See <https://www.kernel.org/doc/html/v6.7/arch/x86/boot.html> for
-        // information on the  field offsets.
-        *u32::mut_from_bytes(&mut buf[0x218..0x21C]).expect("invalid slice for initrd location") =
-            0;
-        *u32::mut_from_bytes(&mut buf[0x21C..0x220]).expect("invalid slice for initrd size") = 0;
+
+        let hdr_range = normalize_setup_data(buf, size_of_val(&self.inner.hdr));
 
         let measurement = buf.measure();
 
-        // The header information starts at offset 0x01F1 from the start of the setup
-        // data.
-        let hdr_start = 0x1F1usize;
-        // We can determine the end of the setup header information by adding the value
-        // of the byte as offset 0x201 to the value 0x202.
-        let hdr_end = 0x202usize + (buf[0x201] as usize);
-        let src = &buf[hdr_start..hdr_end];
+        // Measure the normalized blob in full, before copying any of it into
+        // the boot parameters below.
+        P::measure_input(crate::hal::MeasuredInput::SetupData, buf);
+
+        let src = &buf[hdr_range];
         // If we are loading an older kernel, the setup header might be a bit shorter.
         // New fields for more recent versions of the boot protocol are
         // added to the end of the setup header and there is padding after
@@ -322,12 +320,22 @@ impl ZeroPage {
         self.inner.acpi_rsdp_addr = addr.as_u64();
     }
 
+    /// The longest command line the kernel declares it can accept, excluding
+    /// the trailing NUL, or `None` when the kernel did not declare one.
+    ///
+    /// [`Self::set_cmdline`] overwrites `cmdline_size` with the actual length,
+    /// so read this before that.
+    pub fn max_cmdline_size(&self) -> Option<usize> {
+        match self.inner.hdr.cmdline_size {
+            0 => None,
+            size => Some(size as usize),
+        }
+    }
+
     /// Updates the pointer to the command line parameter string in the zero
     /// page.
-    pub fn set_cmdline<T: AsRef<str>>(&mut self, cmdline: T) {
-        let cmdline =
-            CString::new(cmdline.as_ref().as_bytes()).expect("invalid kernel command-line");
-        let source = cmdline.as_bytes_with_nul();
+    pub fn set_cmdline(&mut self, cmdline: &CStr) {
+        let source = cmdline.to_bytes_with_nul();
         // Create and leak a buffer in the boot allocator so that it can outlive Stage
         // 0.
         let mut buf = Vec::with_capacity_in(source.len(), &BOOT_ALLOC);
@@ -337,7 +345,7 @@ impl ZeroPage {
         self.inner.hdr.cmd_line_ptr = buf.as_ptr() as u32;
         // As per the Linux boot protocol `cmdline_size` does not include the trailing
         // \0.
-        self.inner.hdr.cmdline_size = cmdline.as_bytes().len() as u32;
+        self.inner.hdr.cmdline_size = cmdline.to_bytes().len() as u32;
     }
 
     /// Adds a header to the list of setup headers.
@@ -367,6 +375,43 @@ impl ZeroPage {
     pub fn set_type_of_loader(&mut self, loader_type: u8) {
         self.inner.hdr.type_of_loader = loader_type;
     }
+}
+
+/// Setup-blob file offsets. See <https://www.kernel.org/doc/html/v6.7/arch/x86/boot.html>.
+const RAMDISK_IMAGE_OFFSET: usize = 0x218;
+const RAMDISK_SIZE_OFFSET: usize = 0x21C;
+const SETUP_HEADER_OFFSET: usize = 0x1F1;
+const SETUP_HEADER_SIZE_OFFSET: usize = 0x201;
+
+/// Zeroes the two shape-varying setup-header fields and returns the byte
+/// range of the setup header within `setup_data`.
+///
+/// `ramdisk_image` and `ramdisk_size` are the only setup bytes that vary with
+/// the machine shape, and stage0 replaces both with the RAM disk it actually
+/// loads, so zeroing them loses nothing. Nothing else is normalized.
+fn normalize_setup_data(setup_data: &mut [u8], hdr_capacity: usize) -> Range<usize> {
+    let size = setup_data.len();
+    assert!(
+        size >= RAMDISK_SIZE_OFFSET + 4,
+        "setup data is {size} bytes, too short to hold the setup header's initrd fields"
+    );
+    *u32::mut_from_bytes(&mut setup_data[RAMDISK_IMAGE_OFFSET..RAMDISK_IMAGE_OFFSET + 4])
+        .expect("invalid slice for initrd location") = 0;
+    *u32::mut_from_bytes(&mut setup_data[RAMDISK_SIZE_OFFSET..RAMDISK_SIZE_OFFSET + 4])
+        .expect("invalid slice for initrd size") = 0;
+
+    // The end of the setup header is the value of the byte at 0x201 added to
+    // 0x202.
+    let hdr_end = 0x202usize + (setup_data[SETUP_HEADER_SIZE_OFFSET] as usize);
+    assert!(
+        hdr_end > SETUP_HEADER_OFFSET && hdr_end <= size,
+        "setup header extent {SETUP_HEADER_OFFSET}..{hdr_end} does not fit the {size}-byte setup blob"
+    );
+    assert!(
+        hdr_end - SETUP_HEADER_OFFSET <= hdr_capacity,
+        "setup header extent {SETUP_HEADER_OFFSET}..{hdr_end} is larger than the supported setup header"
+    );
+    SETUP_HEADER_OFFSET..hdr_end
 }
 
 /// Builds an E820 table by reading the low and high memory amount from CMOS.
@@ -414,6 +459,55 @@ fn build_e820_from_nvram<P: crate::Platform>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn setup_blob(size: usize, hdr_size_byte: u8) -> Vec<u8> {
+        let mut blob: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        blob[SETUP_HEADER_SIZE_OFFSET] = hdr_size_byte;
+        blob[RAMDISK_IMAGE_OFFSET..RAMDISK_IMAGE_OFFSET + 4]
+            .copy_from_slice(&0x3f00_0000u32.to_le_bytes());
+        blob[RAMDISK_SIZE_OFFSET..RAMDISK_SIZE_OFFSET + 4]
+            .copy_from_slice(&0x0012_3456u32.to_le_bytes());
+        blob
+    }
+
+    #[test]
+    pub fn normalization_zeroes_only_the_two_initrd_fields() {
+        let original = setup_blob(0x1000, 0x10);
+        let mut blob = original.clone();
+
+        let hdr = normalize_setup_data(&mut blob, 0x1000);
+
+        assert_eq!(hdr, SETUP_HEADER_OFFSET..0x212);
+        assert_eq!(&blob[RAMDISK_IMAGE_OFFSET..RAMDISK_SIZE_OFFSET + 4], &[0u8; 8]);
+        let normalized = RAMDISK_IMAGE_OFFSET..RAMDISK_SIZE_OFFSET + 4;
+        let differing: Vec<usize> = (0..blob.len())
+            .filter(|i| !normalized.contains(i) && blob[*i] != original[*i])
+            .collect();
+        assert_eq!(differing, Vec::<usize>::new());
+        assert_eq!(blob.len(), original.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "too short to hold the setup header's initrd fields")]
+    pub fn normalization_rejects_a_blob_shorter_than_the_initrd_fields() {
+        let mut blob = vec![0u8; RAMDISK_SIZE_OFFSET + 3];
+        normalize_setup_data(&mut blob, 0x1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit the")]
+    pub fn normalization_rejects_a_header_extent_past_the_blob() {
+        // 0x202 + 0xff = 0x301, past the end of a 0x280-byte blob.
+        let mut blob = setup_blob(0x280, 0xff);
+        normalize_setup_data(&mut blob, 0x1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "larger than the supported setup header")]
+    pub fn normalization_rejects_a_header_larger_than_the_supported_structure() {
+        let mut blob = setup_blob(0x1000, 0xff);
+        normalize_setup_data(&mut blob, 0x20);
+    }
 
     #[test]
     pub fn insert_e820_entry_empty_table() {

@@ -14,7 +14,7 @@
 // limitations under the License.
 //
 
-use alloc::{boxed::Box, ffi::CString, string::String, vec};
+use alloc::{boxed::Box, ffi::CString, vec};
 use core::{ffi::c_void, slice};
 
 use x86_64::{PhysAddr, VirtAddr};
@@ -63,6 +63,9 @@ impl Kernel {
         let buf = unsafe { slice::from_raw_parts_mut::<u8>(start_address.as_mut_ptr(), size) };
         let actual_size = fw_cfg.read_file(&file, buf).expect("could not read kernel file");
         assert_eq!(actual_size, size, "kernel size did not match expected size");
+
+        // Measure before deriving the entry point below.
+        P::measure_input(crate::hal::MeasuredInput::Kernel, buf);
 
         let kernel = Self(buf);
         log::debug!("Kernel entry point {:#018x}", kernel.entry());
@@ -123,9 +126,16 @@ impl Kernel {
 
 /// Tries to load the kernel command-line from the fw_cfg device.
 ///
-/// We first try to read it using the traditional selector. If it is not
-/// available there we try to read it using a custom file path.
-pub fn try_load_cmdline<P: crate::Platform>(fw_cfg: &mut FwCfg<P>) -> Option<String> {
+/// The returned byte sequence, trailing NUL included, is what gets measured
+/// and must be what is handed to Linux; stage0 must not append to it
+/// afterwards.
+///
+/// `max_len` is the longest command line the kernel declares it accepts,
+/// excluding the trailing NUL; see [`crate::ZeroPage::max_cmdline_size`].
+pub fn try_load_cmdline<P: crate::Platform>(
+    fw_cfg: &mut FwCfg<P>,
+    max_len: Option<usize>,
+) -> Option<CString> {
     let cmdline_file = fw_cfg.get_cmdline_file()?;
     // Safety: len will always be at least 1 byte, and we don't care about
     // alignment. If the allocation fails, we won't try coercing it into a
@@ -134,10 +144,21 @@ pub fn try_load_cmdline<P: crate::Platform>(fw_cfg: &mut FwCfg<P>) -> Option<Str
     let actual_size = fw_cfg.read_file(&cmdline_file, &mut buf).expect("could not read cmdline");
     assert_eq!(actual_size, cmdline_file.size(), "cmdline size did not match expected size");
 
-    let cmdline = CString::from_vec_with_nul(buf)
-        .expect("invalid kernel command-line")
-        .into_string()
-        .expect("invalid kernel command-line");
-    log::debug!("Kernel cmdline: {}", cmdline);
+    let cmdline = CString::from_vec_with_nul(buf).expect("invalid kernel command-line framing");
+    let text =
+        core::str::from_utf8(cmdline.to_bytes()).expect("kernel command-line is not valid UTF-8");
+    if let Some(max_len) = max_len {
+        assert!(
+            cmdline.to_bytes().len() <= max_len,
+            "kernel command-line is {} bytes, longer than the {} the kernel accepts",
+            cmdline.to_bytes().len(),
+            max_len
+        );
+    }
+
+    // Measure before interpreting anything in it.
+    P::measure_input(crate::hal::MeasuredInput::Cmdline, cmdline.as_bytes_with_nul());
+
+    log::debug!("Kernel cmdline: {}", text);
     Some(cmdline)
 }

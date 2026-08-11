@@ -51,5 +51,8 @@ pub fn try_load_initial_ram_disk<P: crate::Platform>(
     let buf = unsafe { slice::from_raw_parts_mut::<u8>(address.as_mut_ptr(), size) };
     let actual_size = fw_cfg.read_file(&file, buf).expect("could not read initial RAM disk");
     assert_eq!(actual_size, size, "initial RAM disk size did not match expected size");
+
+    // `buf` is the final location, so nothing mutates it after this point.
+    P::measure_input(crate::hal::MeasuredInput::Initrd, buf);
     Some(buf)
 }

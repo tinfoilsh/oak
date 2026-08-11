@@ -23,8 +23,8 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, format, vec::Vec};
-use core::panic::PanicInfo;
+use alloc::{boxed::Box, ffi::CString, format, string::String, vec::Vec};
+use core::{ffi::CStr, panic::PanicInfo};
 
 use linked_list_allocator::LockedHeap;
 use oak_attestation_types::{
@@ -154,18 +154,30 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     // allocator before this point will fail.
     allocator::init_global_allocator(zero_page.e820_table());
 
-    #[allow(unused_variables)]
-    let (setup_data, setup_data_sha2_256_digest) =
-        zero_page.try_fill_hdr_from_setup_data(&mut fwcfg).unwrap_or_default();
-
-    P::populate_zero_page(&mut zero_page);
-
-    let cmdline = kernel::try_load_cmdline(&mut fwcfg).unwrap_or_default();
-
     // Safety: this is the only place where we try to load a kernel, so the backing
     // memory is unused.
     let kernel = unsafe { kernel::Kernel::try_load_kernel_image(&mut fwcfg) }.unwrap();
     let kernel_sha2_256_digest = kernel.measure();
+
+    // The kernel is loaded first because RTMR1 takes the kernel before the setup
+    // data, and both are extended into that one chain.
+    let setup_data_result = zero_page.try_fill_hdr_from_setup_data(&mut fwcfg);
+    assert!(
+        setup_data_result.is_some() || !P::requires_direct_boot_inputs(),
+        "kernel setup data is required, but fw_cfg supplied none"
+    );
+    #[allow(unused_variables)]
+    let (setup_data, setup_data_sha2_256_digest) = setup_data_result.unwrap_or_default();
+
+    P::populate_zero_page(&mut zero_page);
+
+    let cmdline = kernel::try_load_cmdline(&mut fwcfg, zero_page.max_cmdline_size());
+    assert!(
+        cmdline.is_some() || !P::requires_direct_boot_inputs(),
+        "a kernel command line is required, but fw_cfg supplied none"
+    );
+    let cmdline = cmdline.unwrap_or_default();
+    let cmdline_str = cmdline.to_str().expect("kernel command-line is not valid UTF-8");
 
     // Set up the allocator for ACPI-related memory in the EBDA region.
     acpi::setup_low_allocator(&mut zero_page).unwrap();
@@ -186,26 +198,33 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
 
     // Verify ACPI table integrity against cmdline-specified hash (if present).
     if P::interprets_acpi_hash_parameter() {
-        acpi_verify::verify_acpi_hash(&cmdline, &acpi_sha2_256_digest);
+        acpi_verify::verify_acpi_hash(cmdline_str, &acpi_sha2_256_digest);
     }
 
-    let ram_disk_sha2_256_digest =
-        initramfs::try_load_initial_ram_disk(&mut fwcfg, zero_page.e820_table(), &kernel)
-            .map(|ram_disk| {
-                zero_page.set_initial_ram_disk(ram_disk);
-                ram_disk.measure()
-            })
-            .unwrap_or_default();
+    let ram_disk =
+        initramfs::try_load_initial_ram_disk(&mut fwcfg, zero_page.e820_table(), &kernel);
+    assert!(
+        ram_disk.is_some() || !P::requires_direct_boot_inputs(),
+        "a nonempty initial RAM disk is required, but fw_cfg supplied none"
+    );
+    let ram_disk_sha2_256_digest = ram_disk
+        .map(|ram_disk| {
+            zero_page.set_initial_ram_disk(ram_disk);
+            ram_disk.measure()
+        })
+        .unwrap_or_default();
 
     #[cfg(feature = "sev_kernel_hashes")]
     {
-    // Before writing these values to the event log, if a kernel hashes table was supplied,
-    // do a quick check to verify that the launch primitives are valid via measured direct boot
-    assert!(P::validate_measured_boot(
-        cmdline.as_bytes(),
-        &ram_disk_sha2_256_digest,
-        setup_data.as_bytes(),
-        kernel.as_bytes()));
+        // Before writing these values to the event log, if a kernel hashes table was
+        // supplied, do a quick check to verify that the launch primitives are
+        // valid via measured direct boot
+        assert!(P::validate_measured_boot(
+            cmdline.as_bytes(),
+            &ram_disk_sha2_256_digest,
+            setup_data.as_bytes(),
+            kernel.as_bytes()
+        ));
     }
 
     // QEMU assumes all SEV VMs use OVMF, and leaves type_of_loader 0x00. This
@@ -215,15 +234,53 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
 
     let memory_map_sha2_256_digest = zero_page.e820_table().measure();
 
-    let stage0_event_proto = oak_proto_rust::oak::attestation::v1::Stage0Measurements {
-        setup_data_digest: setup_data_sha2_256_digest.as_bytes().to_vec(),
-        kernel_measurement: kernel_sha2_256_digest.as_bytes().to_vec(),
-        ram_disk_digest: ram_disk_sha2_256_digest.as_bytes().to_vec(),
-        memory_map_digest: memory_map_sha2_256_digest.as_bytes().to_vec(),
-        acpi_digest: acpi_sha2_256_digest.as_bytes().to_vec(),
-        kernel_cmdline: cmdline.clone(),
-    };
+    log::debug!("Kernel image digest: sha2-256:{}", hex::encode(kernel_sha2_256_digest));
+    log::debug!("Kernel setup data digest: sha2-256:{}", hex::encode(setup_data_sha2_256_digest));
+    log::debug!("Kernel command-line: {}", cmdline_str);
+    log::debug!("Initial RAM disk digest: sha2-256:{}", hex::encode(ram_disk_sha2_256_digest));
+    log::debug!("ACPI table generation digest: sha2-256:{}", hex::encode(acpi_sha2_256_digest));
+    log::debug!("E820 table digest: sha2-256:{}", hex::encode(memory_map_sha2_256_digest));
 
+    let cmdline = if P::dice_handoff() {
+        let stage0_event_proto = oak_proto_rust::oak::attestation::v1::Stage0Measurements {
+            setup_data_digest: setup_data_sha2_256_digest.as_bytes().to_vec(),
+            kernel_measurement: kernel_sha2_256_digest.as_bytes().to_vec(),
+            ram_disk_digest: ram_disk_sha2_256_digest.as_bytes().to_vec(),
+            memory_map_digest: memory_map_sha2_256_digest.as_bytes().to_vec(),
+            acpi_digest: acpi_sha2_256_digest.as_bytes().to_vec(),
+            kernel_cmdline: String::from(cmdline_str),
+        };
+        run_dice_handoff::<P>(&mut zero_page, &cmdline, stage0_event_proto)
+    } else {
+        cmdline
+    };
+    zero_page.set_cmdline(&cmdline);
+
+    log::info!("jumping to kernel at {:#018x}", kernel.entry().as_u64());
+
+    // Clean-ups we need to do just before we jump to the kernel proper: clean up
+    // the early GHCB and FW_CFG DMA buffers we used, and switch back to a
+    // hugepage for the first 2M of memory.
+    drop(fwcfg);
+    // After the call to `deinit_platform`:
+    //  - Do not log anything any more.
+    //  - Do not allocate memory.
+    P::deinit_platform();
+    paging::remap_first_huge_page::<P>();
+
+    unsafe {
+        kernel.jump_to_kernel(zero_page);
+    }
+}
+
+/// Derives a sealing CDI, writes the DICE evidence and the encoded event log
+/// into reserved memory, and returns the kernel command line with the
+/// parameters that point at them appended.
+fn run_dice_handoff<P: hal::Platform>(
+    zero_page: &mut zero_page::ZeroPage,
+    cmdline: &CStr,
+    stage0_event_proto: oak_proto_rust::oak::attestation::v1::Stage0Measurements,
+) -> CString {
     // Use the root derived key as the UDS (unique device secret) for deriving
     // sealing keys.
     let mut uds: DerivedKey = P::get_derived_key().expect("couldn't get derived key");
@@ -241,12 +298,6 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
         base
     };
 
-    log::debug!("Kernel image digest: sha2-256:{}", hex::encode(kernel_sha2_256_digest));
-    log::debug!("Kernel setup data digest: sha2-256:{}", hex::encode(setup_data_sha2_256_digest));
-    log::debug!("Kernel command-line: {}", cmdline);
-    log::debug!("Initial RAM disk digest: sha2-256:{}", hex::encode(ram_disk_sha2_256_digest));
-    log::debug!("ACPI table generation digest: sha2-256:{}", hex::encode(acpi_sha2_256_digest));
-    log::debug!("E820 table digest: sha2-256:{}", hex::encode(memory_map_sha2_256_digest));
     log::debug!("Event digest: sha2-256:{}", hex::encode(event_sha2_256_digest));
 
     let mut attester = P::get_attester().expect("couldn't get a valid attester");
@@ -325,6 +376,7 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     let extra = format!(
         "--{DICE_DATA_CMDLINE_PARAM}={attestation_data:p} --{EVENTLOG_CMDLINE_PARAM}={event_log_data:p} --{DICE_DATA_LENGTH_CMDLINE_PARAM}={sensitive_attestation_data_length}"
     );
+    let cmdline = cmdline.to_str().expect("kernel command-line is not valid UTF-8");
     let cmdline = if cmdline.is_empty() {
         extra
     } else if cmdline.contains("--") {
@@ -332,23 +384,7 @@ pub fn rust64_start<P: hal::Platform>() -> ! {
     } else {
         format!("{} -- {}", cmdline, extra)
     };
-    zero_page.set_cmdline(cmdline);
-
-    log::info!("jumping to kernel at {:#018x}", kernel.entry().as_u64());
-
-    // Clean-ups we need to do just before we jump to the kernel proper: clean up
-    // the early GHCB and FW_CFG DMA buffers we used, and switch back to a
-    // hugepage for the first 2M of memory.
-    drop(fwcfg);
-    // After the call to `deinit_platform`:
-    //  - Do not log anything any more.
-    //  - Do not allocate memory.
-    P::deinit_platform();
-    paging::remap_first_huge_page::<P>();
-
-    unsafe {
-        kernel.jump_to_kernel(zero_page);
-    }
+    CString::new(cmdline).expect("invalid kernel command-line")
 }
 
 /// Common panic routine for the Stage0 binaries. This needs to be wrapped in a
