@@ -72,6 +72,34 @@ pub enum PageAssignment {
     Private,
 }
 
+/// A VMM-supplied boot-policy input that stage0 measures before it uses it.
+///
+/// The variants are the frozen event set of the measured-boot profile a
+/// platform implements. No event is conditional: a verifier cannot tell a
+/// skipped extension apart from a different input.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MeasuredInput {
+    /// The complete TD Hand-Off Block, including the eight-byte
+    /// `EndOfHobList` terminator.
+    TdHob,
+    /// The whole blob as the VMM supplies it, including the zero padding the
+    /// VMM appends.
+    TableLoader,
+    /// The whole file as loaded, before any linker command patches it.
+    AcpiRsdp,
+    /// The whole file as loaded, before any linker command patches it.
+    AcpiTables,
+    /// The protected-mode kernel only, hashed as an ordinary byte string
+    /// rather than with PE/COFF Authenticode rules.
+    Kernel,
+    /// The whole bzImage setup region, after normalization.
+    SetupData,
+    /// The command line exactly as handed to Linux, including its single
+    /// trailing NUL byte.
+    Cmdline,
+    Initrd,
+}
+
 #[cfg_attr(test, mockall::automock(
     type Mmio<S: PageSize> = <Base as Platform>::Mmio<S>;
     type Attester = <Base as Platform>::Attester;
@@ -127,6 +155,44 @@ pub trait Platform {
     /// Platform-specific modifications and validations of ACPI tables, starting
     /// from RSDP, including RSDT, XSDT, APIC aka MADT.
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str>;
+
+    /// Measures `data` as `input`.
+    ///
+    /// Stage0 calls this immediately before it uses `data`, never batched at a
+    /// later point in boot: when stage0 touches input *N*, inputs 1..*N* are
+    /// then already committed to an append-only register, and an attacker who
+    /// takes over at that point can only append.
+    ///
+    /// Platforms without runtime measurement registers do nothing here.
+    fn measure_input(input: MeasuredInput, data: &[u8]);
+
+    /// Whether stage0 performs the Oak DICE and event-log handoff.
+    ///
+    /// A platform that measures the command line into a register must not:
+    /// the handoff appends `--dice-data` and friends to the command line
+    /// after it was measured.
+    fn dice_handoff() -> bool {
+        true
+    }
+
+    /// Whether stage0 interprets an `acpi_hash=` kernel command-line
+    /// parameter as an expected digest of the ACPI inputs.
+    ///
+    /// It is a bridge for platforms with no measurement register to bind ACPI
+    /// content to. Reading it would mean interpreting a command-line
+    /// parameter before the command line has been measured.
+    fn interprets_acpi_hash_parameter() -> bool {
+        true
+    }
+
+    /// Whether the QEMU direct-boot inputs — setup data, kernel command line
+    /// and a nonempty initial RAM disk — are all required.
+    ///
+    /// A platform that measures them must require them: an input that could
+    /// be legitimately absent would make its event conditional.
+    fn requires_direct_boot_inputs() -> bool {
+        false
+    }
 
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///
@@ -219,7 +285,10 @@ pub trait Platform {
     // Validate required components for measured boot. In SEV-SNP, these launch
     // primitives are found in the kernel hashes table
     fn validate_measured_boot(
-       cmdline: &[u8], initrd_digest: &[u8], kernel_setup_data: &[u8], kernel_bytes: &[u8]
+        cmdline: &[u8],
+        initrd_digest: &[u8],
+        kernel_setup_data: &[u8],
+        kernel_bytes: &[u8],
     ) -> bool;
 }
 

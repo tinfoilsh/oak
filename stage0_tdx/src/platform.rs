@@ -28,7 +28,7 @@ use core::{
 use log::info;
 use oak_linux_boot_params::{BootE820Entry, E820EntryType};
 use oak_stage0::{
-    hal::PortFactory,
+    hal::{MeasuredInput, PortFactory},
     mailbox::{FirmwareMailbox, OsMailbox},
     paging,
     paging::PageTableRefs,
@@ -398,6 +398,8 @@ impl oak_stage0::Platform for Tdx {
 
         info!("initialize platform completed");
     }
+
+    fn measure_input(_input: MeasuredInput, _data: &[u8]) {}
 
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str> {
         // In TDX, we need add a MultiprocessorWakeupStructure (ACPI specification table

@@ -34,7 +34,7 @@ use oak_sev_guest::{
 };
 use oak_stage0::{
     allocator::Shared,
-    hal::{Base, PageAssignment, Platform, PortFactory},
+    hal::{Base, MeasuredInput, PageAssignment, Platform, PortFactory},
     paging::PageEncryption,
     BootAllocator, Rsdp, ZeroPage, BOOT_ALLOC,
 };
@@ -54,7 +54,8 @@ pub static AP_JUMP_TABLE: MaybeUninit<ApJumpTable> = MaybeUninit::uninit();
 #[cfg(feature = "sev_kernel_hashes")]
 #[link_section = ".snp_hash_table"]
 #[no_mangle]
-static mut SEV_HASH_TABLE: MaybeUninit<kernel_hash_tables::PaddedSevHashTable> = MaybeUninit::uninit();
+static mut SEV_HASH_TABLE: MaybeUninit<kernel_hash_tables::PaddedSevHashTable> =
+    MaybeUninit::uninit();
 
 static GHCB_WRAPPER: Ghcb = Ghcb::new();
 
@@ -264,6 +265,10 @@ impl Platform for Sev {
         result
     }
 
+    fn measure_input(_input: MeasuredInput, _data: &[u8]) {
+        // SEV-SNP has no runtime measurement register to extend.
+    }
+
     fn populate_zero_page(zero_page: &mut ZeroPage) {
         if sev_status().contains(SevStatus::SNP_ACTIVE) {
             // Safety: we're only interested in the pointer value of SEV_SECRETS, not its
@@ -360,21 +365,33 @@ impl Platform for Sev {
 
     #[cfg(feature = "sev_kernel_hashes")]
     fn validate_measured_boot(
-       cmdline: &[u8], initrd_digest: &[u8], kernel_setup_data: &[u8], kernel_bytes: &[u8]
+        cmdline: &[u8],
+        initrd_digest: &[u8],
+        kernel_setup_data: &[u8],
+        kernel_bytes: &[u8],
     ) -> bool {
         log::debug!("validating measured boot primitives");
         // This address is well-defined by UEFI:
         // https://github.com/tianocore/edk2/blob/f98662c5e35b6ab60f46ee4350fa0e6eab0497cf/OvmfPkg/ResetVector/X64/OvmfSevMetadata.asm#L88-L91
         let sev_hash_table = 0x10c00 as *mut kernel_hash_tables::PaddedSevHashTable;
         let sev_hash_table = unsafe { &mut *sev_hash_table };
-        let res = kernel_hash_tables::validate_hash_table(&sev_hash_table, cmdline, initrd_digest, kernel_setup_data, kernel_bytes);
+        let res = kernel_hash_tables::validate_hash_table(
+            &sev_hash_table,
+            cmdline,
+            initrd_digest,
+            kernel_setup_data,
+            kernel_bytes,
+        );
         log::debug!("validated measured boot primitives");
         res
     }
 
     #[cfg(not(feature = "sev_kernel_hashes"))]
     fn validate_measured_boot(
-       _cmdline: &[u8], _initrd_digest: &[u8], _kernel_setup_data: &[u8], _kernel_bytes: &[u8]
+        _cmdline: &[u8],
+        _initrd_digest: &[u8],
+        _kernel_setup_data: &[u8],
+        _kernel_bytes: &[u8],
     ) -> bool {
         log::debug!("sev_kernel_hashes is not compiled, skipping");
         true

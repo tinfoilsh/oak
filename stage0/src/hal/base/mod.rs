@@ -32,7 +32,7 @@ use x86_64::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::{PageAssignment, PortFactory};
+use super::{MeasuredInput, PageAssignment, PortFactory};
 use crate::{acpi_tables::Rsdp, paging::PageEncryption, zero_page::ZeroPage};
 
 pub struct Base {}
@@ -83,6 +83,8 @@ impl crate::Platform for Base {
     fn finalize_acpi_tables(_rsdp: &mut Rsdp) -> Result<(), &'static str> {
         Ok(())
     }
+
+    fn measure_input(_input: MeasuredInput, _data: &[u8]) {}
 
     fn deinit_platform() {}
 
@@ -137,7 +139,10 @@ impl crate::Platform for Base {
     }
 
     fn validate_measured_boot(
-       _cmdline: &[u8], _initrd_digest: &[u8], _kernel_setup_data: &[u8], _kernel_bytes: &[u8]
+        _cmdline: &[u8],
+        _initrd_digest: &[u8],
+        _kernel_setup_data: &[u8],
+        _kernel_bytes: &[u8],
     ) -> bool {
         log::debug!("Empty implementation for measured boot");
         true
