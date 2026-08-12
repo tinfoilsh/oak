@@ -194,6 +194,18 @@ pub trait Platform {
         false
     }
 
+    /// Whether stage0 executes only the `etc/table-loader` command set and file
+    /// set that the platform's measurement profile defines, aborting on
+    /// anything else.
+    ///
+    /// A platform that measures the blob must not run instructions or load
+    /// files its profile does not define, and must not silently skip them
+    /// either: a skipped `WRITE_POINTER` leaves the structure QEMU expected to
+    /// be patched holding its placeholder.
+    fn restricts_table_loader() -> bool {
+        false
+    }
+
     /// Platform-specific cleanups just before stage0 jumps to the kernel.
     ///
     /// The assumption is that after this operation there will no longer be any

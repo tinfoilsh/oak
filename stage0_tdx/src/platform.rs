@@ -422,6 +422,13 @@ impl oak_stage0::Platform for Tdx {
         true
     }
 
+    fn restricts_table_loader() -> bool {
+        // This also refuses the VMM-specific `AddPci*` commands: they read an
+        // unmeasured `pci-crs-allowlist` fw_cfg file and patch it into tables
+        // that RTMR0 has already committed to.
+        true
+    }
+
     fn finalize_acpi_tables(rsdp: &mut Rsdp) -> Result<(), &'static str> {
         // In TDX, we need add a MultiprocessorWakeupStructure (ACPI specification table
         // 5.43) entry with the OS Mailbox Address to the MADT table. If

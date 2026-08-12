@@ -184,6 +184,13 @@ pub fn build_acpi_tables<P: crate::Platform>(
         )
     };
 
+    // Executing exactly the command set and file set the profile defines is a
+    // statement about what this firmware is willing to do, so the whole script
+    // is checked before any of it runs.
+    if P::restricts_table_loader() {
+        commands::validate_profile(commands)?;
+    }
+
     for command in commands {
         command.invoke(&mut files, fwcfg, pci_windows.as_ref(), inputs)?;
     }
@@ -445,6 +452,122 @@ mod tests {
         println!("ECOMMAND 0: {:?}", &expected_commands[0]);
         assert_that!(&commands[0], eq(&expected_commands[0]));
         assert_that!(commands, container_eq(expected_commands));
+    }
+
+    /// A minimal but well-formed profile script: allocate both permitted
+    /// files, patch and checksum them, then the zero terminator and padding.
+    fn profile_script() -> Vec<RomfileCommand> {
+        vec![
+            Allocate::new("etc/acpi/rsdp", 16, Zone::FSeg).into(),
+            Allocate::new("etc/acpi/tables", 64, Zone::High).into(),
+            AddPointer::new("etc/acpi/rsdp", "etc/acpi/tables", 16, 4).into(),
+            AddChecksum::new("etc/acpi/rsdp", 8, 0, 20).into(),
+            RomfileCommand::default(),
+            RomfileCommand::default(),
+        ]
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_accepts_permitted_commands_and_a_zero_terminator() {
+        expect_that!(validate_profile(&profile_script()), ok(()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_accepts_the_recorded_qemu_script() {
+        let raw = std::fs::read(oak_file_utils::data_path("stage0/testdata/table_loader"))
+            .expect("failed to read test data");
+        // Safety: `size_of` bounds the slice to the original array.
+        let commands = unsafe {
+            core::slice::from_raw_parts(
+                raw.as_ptr() as *const _ as *const RomfileCommand,
+                raw.len() / core::mem::size_of::<RomfileCommand>(),
+            )
+        };
+
+        expect_that!(validate_profile(commands), ok(()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_rejects_write_pointer() {
+        let mut script = profile_script();
+        script.insert(4, RomfileCommand::with_tag(4));
+
+        expect_that!(validate_profile(&script), err(anything()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_rejects_an_unknown_command() {
+        let mut script = profile_script();
+        script.insert(4, RomfileCommand::with_tag(42));
+        expect_that!(validate_profile(&script), err(anything()));
+
+        // Including the VMM-specific commands, which read an unmeasured file.
+        script[4] = RomfileCommand::with_tag(CommandTag::AddPciHoles as u32);
+        expect_that!(validate_profile(&script), err(anything()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_rejects_allocating_a_third_file() {
+        let mut script = profile_script();
+        script.insert(2, Allocate::new("etc/acpi/dsdt", 16, Zone::High).into());
+
+        expect_that!(validate_profile(&script), err(anything()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_rejects_a_command_naming_another_file() {
+        let mut script = profile_script();
+        script.insert(3, AddPointer::new("etc/acpi/tables", "etc/vmgenid", 0, 8).into());
+        expect_that!(validate_profile(&script), err(anything()));
+
+        let mut script = profile_script();
+        script.insert(3, AddChecksum::new("etc/table-loader", 0, 0, 4).into());
+        expect_that!(validate_profile(&script), err(anything()));
+    }
+
+    #[gtest]
+    pub fn table_loader_profile_rejects_a_non_zero_byte_after_the_terminator() {
+        // A command that follows the terminator.
+        let mut script = profile_script();
+        script[5] = AddChecksum::new("etc/acpi/rsdp", 8, 0, 20).into();
+        expect_that!(validate_profile(&script), err(anything()));
+
+        // A non-zero payload in the terminator itself.
+        let mut script = profile_script();
+        script[4].set_body_byte(0, 1);
+        expect_that!(validate_profile(&script), err(anything()));
+
+        // A single non-zero byte in the padding beyond it.
+        let mut script = profile_script();
+        script[5].set_body_byte(123, 0xff);
+        expect_that!(validate_profile(&script), err(anything()));
+    }
+
+    #[gtest]
+    pub fn unknown_command_tags_make_the_script_invalid() {
+        let mut files = TestFiles::default();
+        let mut inputs = AcpiInputs::new::<crate::hal::Base>();
+
+        // Padding and proprietary VMM-specific commands stay ignorable on
+        // platforms that do not restrict the script. Any other unknown tag is
+        // an invalid script, as it was before `WRITE_POINTER` was dropped.
+        expect_that!(
+            RomfileCommand::default().invoke(&mut files, &mut TestFirmware, None, &mut inputs),
+            ok(())
+        );
+        expect_that!(
+            RomfileCommand::with_tag(0x8000_0002).invoke(
+                &mut files,
+                &mut TestFirmware,
+                None,
+                &mut inputs
+            ),
+            ok(())
+        );
+        expect_that!(
+            RomfileCommand::with_tag(4).invoke(&mut files, &mut TestFirmware, None, &mut inputs),
+            err(anything())
+        );
     }
 
     #[test]

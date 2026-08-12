@@ -14,6 +14,8 @@
 // limitations under the License.
 //
 
+use core::ffi::CStr;
+
 use strum::FromRepr;
 
 use crate::{
@@ -50,6 +52,12 @@ pub enum CommandTag {
     AddPciHoles = 0x80000001,
     AddPciRootStage1 = 0x80000003,
     AddPciRootStage2 = 0x80000004,
+}
+
+impl CommandTag {
+    /// VMM-specific commands that are not supported by QEMU should have the
+    /// highest bit set.
+    pub const VMM_SPECIFIC: u32 = 0x80000000;
 }
 
 pub trait Invoke<FW: Firmware, F: Files> {
@@ -140,6 +148,89 @@ impl RomfileCommand {
     fn tag(&self) -> Option<CommandTag> {
         CommandTag::from_repr(self.tag)
     }
+
+    /// Checks one command against the command set and file set the profile
+    /// defines.
+    fn check_profile(&self) -> Result<(), &'static str> {
+        // Safety: we extract the value out of the union based on the tag value,
+        // which is safe to do.
+        match self.tag() {
+            Some(CommandTag::Allocate) => check_profile_file(unsafe { &self.body.allocate }.file()),
+            Some(CommandTag::AddPointer) => {
+                let pointer = unsafe { &self.body.pointer };
+                check_profile_file(pointer.dest_file())?;
+                check_profile_file(pointer.src_file())
+            }
+            Some(CommandTag::AddChecksum) => {
+                check_profile_file(unsafe { &self.body.checksum }.file())
+            }
+            _ => Err("'etc/table-loader' uses a command the measurement profile does not define"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl RomfileCommand {
+    /// Testing only: a command with an arbitrary tag and a zeroed body.
+    pub fn with_tag(tag: u32) -> Self {
+        RomfileCommand { tag, body: Default::default() }
+    }
+
+    /// Testing only: sets one byte of the command body.
+    pub fn set_body_byte(&mut self, index: usize, value: u8) {
+        // Safety: every byte sequence is valid as a u8 array.
+        let mut padding = unsafe { self.body.padding };
+        padding[index] = value;
+        self.body = Body { padding };
+    }
+}
+
+/// The only files a profile-restricted `etc/table-loader` script may name.
+///
+/// Matched exactly rather than by suffix: the point is to bound what this
+/// firmware is willing to load, and a suffix match would accept a file the
+/// profile does not define.
+const PROFILE_FILES: [&CStr; 2] = [c"etc/acpi/rsdp", c"etc/acpi/tables"];
+
+fn check_profile_file(name: &CStr) -> Result<(), &'static str> {
+    if PROFILE_FILES.contains(&name) {
+        Ok(())
+    } else {
+        Err("'etc/table-loader' names a file the measurement profile does not define")
+    }
+}
+
+/// Checks a whole `etc/table-loader` script against the command set and file
+/// set the measurement profile defines, before any of it is executed.
+///
+/// Permitted commands are `ALLOCATE`, `ADD_POINTER` and `ADD_CHECKSUM`;
+/// permitted files are `etc/acpi/rsdp` and `etc/acpi/tables`; and a zero
+/// command word terminates the script, after which every remaining byte must
+/// be zero. Everything else, including `WRITE_POINTER`, aborts the boot.
+///
+/// This is not validation of values that the measurement already covers —
+/// zones, alignments, offsets and table contents are still the verifier's
+/// business. It is a refusal to execute instructions or load files the profile
+/// does not define. Ignoring them instead would be worse than either
+/// alternative: the effect QEMU expected silently never happens, leaving a
+/// structure holding its placeholder.
+pub fn validate_profile(commands: &[RomfileCommand]) -> Result<(), &'static str> {
+    let mut terminated = false;
+    for command in commands {
+        if !terminated {
+            if command.tag != 0 {
+                command.check_profile()?;
+                continue;
+            }
+            terminated = true;
+        }
+        // Safety: interpreting the union as a byte array is safe, as it makes no
+        // assumptions about the meaning of any of the bytes.
+        if command.tag != 0 || unsafe { command.body.padding } != [0u8; 124] {
+            return Err("'etc/table-loader' has a non-zero byte after its terminator");
+        }
+    }
+    Ok(())
 }
 
 impl<FW: Firmware, F: Files> Invoke<FW, F> for RomfileCommand {
@@ -150,14 +241,18 @@ impl<FW: Firmware, F: Files> Invoke<FW, F> for RomfileCommand {
         pci_windows: Option<&PciWindows>,
         inputs: &mut AcpiInputs,
     ) -> Result<(), &'static str> {
-        // Stage0 implements only the commands it needs to construct the
-        // tables; anything else is not a capability of this firmware at all.
-        // A zero command word is the VMM's padding, not an error.
+        // A zero command word is the VMM's padding, and a proprietary
+        // VMM-specific command this build does not implement is ignorable;
+        // any other unknown tag means the script is not one stage0 can run.
         let Some(tag) = self.tag() else {
-            if self.tag != 0 {
-                log::warn!("ignoring unimplemented ACPI linker command {:#x}", self.tag);
+            if self.tag == 0 {
+                return Ok(());
             }
-            return Ok(());
+            if self.tag > CommandTag::VMM_SPECIFIC {
+                log::warn!("ignoring proprietary ACPI linker command with tag {:#x}", self.tag);
+                return Ok(());
+            }
+            return Err("Invalid command tag in table-loader");
         };
 
         // Safety: we extract the value out of the union based on the tag value, which
